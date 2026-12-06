@@ -1,0 +1,18 @@
+{
+  "connections": [
+    {"pin":"U1:24","kind":"net_port_bi","net":"QSPI_IO3"},
+    {"pin":"U1:25","kind":"net_port_bi","net":"QSPI_IO2"},
+    {"pin":"U1:26","kind":"net_port_bi","net":"QSPI_IO0"},
+    {"pin":"U1:27","kind":"net_port_bi","net":"QSPI_IO1"},
+    {"pin":"U1:28","kind":"net_port_bi","net":"QSPI_CLK"},
+    {"pin":"U1:110","kind":"net_port_bi","net":"QSPI_CS_N"}
+  ],
+  "rules": {
+    "avoidTitleBlock": true,
+    "avoidPinFanout": true,
+    "staggerLabels": true,
+    "offsetRange": [18, 80],
+    "offsetStep": 6,
+    "minLabelGap": 12
+  }
+}

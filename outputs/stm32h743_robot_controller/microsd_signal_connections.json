@@ -1,0 +1,20 @@
+{
+  "connections": [
+    {"pin":"J1:1","kind":"net_port_bi","net":"SD_D2"},
+    {"pin":"J1:2","kind":"net_port_bi","net":"SD_D3"},
+    {"pin":"J1:3","kind":"net_port_bi","net":"SD_CMD"},
+    {"pin":"J1:4","kind":"power","net":"+3V3"},
+    {"pin":"J1:5","kind":"net_port_bi","net":"SD_CLK"},
+    {"pin":"J1:6","kind":"ground","net":"GND"},
+    {"pin":"J1:7","kind":"net_port_bi","net":"SD_D0"},
+    {"pin":"J1:8","kind":"net_port_bi","net":"SD_D1"}
+  ],
+  "rules": {
+    "avoidTitleBlock": true,
+    "avoidPinFanout": true,
+    "staggerLabels": true,
+    "offsetRange": [18, 80],
+    "offsetStep": 6,
+    "minLabelGap": 12
+  }
+}

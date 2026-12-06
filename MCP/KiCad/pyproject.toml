@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eda-agent-hub-kicad"
+version = "0.4.0"
+description = "Local MCP tools for KiCad projects and PCB Editor sessions"
+requires-python = ">=3.11"
+dependencies = ["mcp>=2.0,<3", "pydantic>=2.0,<3"]
+
+[project.optional-dependencies]
+ipc = ["kicad-python==0.7.1"]
+
+[project.scripts]
+kicad-agent-mcp = "kicad_agent_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+

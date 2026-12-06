@@ -1,0 +1,25 @@
+[project]
+name = "keysight-ads-mcp"
+version = "0.5.0"
+description = "Safe MCP automation for Keysight Advanced Design System"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=2.0,<3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0,<9"]
+
+[project.scripts]
+ads-mcp = "ads_mcp.server:main"
+
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

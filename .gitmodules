@@ -1,0 +1,3 @@
+[submodule "MCP/easyeda-agent"]
+	path = MCP/easyeda-agent
+	url = https://github.com/zhoushoujianwork/easyeda-agent.git

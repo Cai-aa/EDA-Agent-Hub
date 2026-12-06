@@ -1,0 +1,25 @@
+{
+  "connections": [
+    {"pin":"U2:23","kind":"net_port_bi","net":"FMC_A0"},
+    {"pin":"U2:24","kind":"net_port_bi","net":"FMC_A1"},
+    {"pin":"U2:25","kind":"net_port_bi","net":"FMC_A2"},
+    {"pin":"U2:26","kind":"net_port_bi","net":"FMC_A3"},
+    {"pin":"U2:29","kind":"net_port_bi","net":"FMC_A4"},
+    {"pin":"U2:30","kind":"net_port_bi","net":"FMC_A5"},
+    {"pin":"U2:31","kind":"net_port_bi","net":"FMC_A6"},
+    {"pin":"U2:32","kind":"net_port_bi","net":"FMC_A7"},
+    {"pin":"U2:33","kind":"net_port_bi","net":"FMC_A8"},
+    {"pin":"U2:34","kind":"net_port_bi","net":"FMC_A9"},
+    {"pin":"U2:22","kind":"net_port_bi","net":"FMC_A10"},
+    {"pin":"U2:35","kind":"net_port_bi","net":"FMC_A11"},
+    {"pin":"U2:36","kind":"net_port_bi","net":"FMC_A12"}
+  ],
+  "rules": {
+    "avoidTitleBlock": true,
+    "avoidPinFanout": true,
+    "staggerLabels": true,
+    "offsetRange": [18, 100],
+    "offsetStep": 6,
+    "minLabelGap": 12
+  }
+}

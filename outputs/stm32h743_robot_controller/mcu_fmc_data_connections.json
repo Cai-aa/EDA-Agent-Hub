@@ -1,0 +1,95 @@
+{
+  "connections": [
+    {
+      "pin": "U1:104",
+      "kind": "net_port_bi",
+      "net": "FMC_D0"
+    },
+    {
+      "pin": "U1:105",
+      "kind": "net_port_bi",
+      "net": "FMC_D1"
+    },
+    {
+      "pin": "U1:142",
+      "kind": "net_port_bi",
+      "net": "FMC_D2"
+    },
+    {
+      "pin": "U1:143",
+      "kind": "net_port_bi",
+      "net": "FMC_D3"
+    },
+    {
+      "pin": "U1:68",
+      "kind": "net_port_bi",
+      "net": "FMC_D4"
+    },
+    {
+      "pin": "U1:69",
+      "kind": "net_port_bi",
+      "net": "FMC_D5"
+    },
+    {
+      "pin": "U1:70",
+      "kind": "net_port_bi",
+      "net": "FMC_D6"
+    },
+    {
+      "pin": "U1:73",
+      "kind": "net_port_bi",
+      "net": "FMC_D7"
+    },
+    {
+      "pin": "U1:74",
+      "kind": "net_port_bi",
+      "net": "FMC_D8"
+    },
+    {
+      "pin": "U1:75",
+      "kind": "net_port_bi",
+      "net": "FMC_D9"
+    },
+    {
+      "pin": "U1:76",
+      "kind": "net_port_bi",
+      "net": "FMC_D10"
+    },
+    {
+      "pin": "U1:77",
+      "kind": "net_port_bi",
+      "net": "FMC_D11"
+    },
+    {
+      "pin": "U1:78",
+      "kind": "net_port_bi",
+      "net": "FMC_D12"
+    },
+    {
+      "pin": "U1:96",
+      "kind": "net_port_bi",
+      "net": "FMC_D13"
+    },
+    {
+      "pin": "U1:97",
+      "kind": "net_port_bi",
+      "net": "FMC_D14"
+    },
+    {
+      "pin": "U1:98",
+      "kind": "net_port_bi",
+      "net": "FMC_D15"
+    }
+  ],
+  "rules": {
+    "avoidTitleBlock": true,
+    "avoidPinFanout": true,
+    "staggerLabels": true,
+    "offsetRange": [
+      18,
+      180
+    ],
+    "offsetStep": 6,
+    "minLabelGap": 12
+  }
+}

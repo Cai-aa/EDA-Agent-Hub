@@ -1,0 +1,17 @@
+{
+  "connections": [
+    {"pin":"J1:9","kind":"net_port_bi","net":"SD_DETECT"},
+    {"pin":"J1:10","kind":"ground","net":"GND"},
+    {"pin":"J1:11","kind":"ground","net":"GND"},
+    {"pin":"J1:12","kind":"ground","net":"GND"},
+    {"pin":"J1:13","kind":"ground","net":"GND"}
+  ],
+  "rules": {
+    "avoidTitleBlock": true,
+    "avoidPinFanout": true,
+    "staggerLabels": true,
+    "offsetRange": [18, 80],
+    "offsetStep": 6,
+    "minLabelGap": 12
+  }
+}

@@ -1,0 +1,65 @@
+{
+  "connections": [
+    {
+      "pin": "U1:108",
+      "kind": "net_port_bi",
+      "net": "FMC_BA0"
+    },
+    {
+      "pin": "U1:109",
+      "kind": "net_port_bi",
+      "net": "FMC_BA1"
+    },
+    {
+      "pin": "U1:112",
+      "kind": "net_port_bi",
+      "net": "SDRAM_CLK"
+    },
+    {
+      "pin": "U1:59",
+      "kind": "net_port_bi",
+      "net": "SDRAM_RAS_N"
+    },
+    {
+      "pin": "U1:160",
+      "kind": "net_port_bi",
+      "net": "SDRAM_CAS_N"
+    },
+    {
+      "pin": "U1:32",
+      "kind": "net_port_bi",
+      "net": "SDRAM_WE_N"
+    },
+    {
+      "pin": "U1:163",
+      "kind": "net_port_bi",
+      "net": "SDRAM_CKE"
+    },
+    {
+      "pin": "U1:164",
+      "kind": "net_port_bi",
+      "net": "SDRAM_CS_N"
+    },
+    {
+      "pin": "U1:169",
+      "kind": "net_port_bi",
+      "net": "SDRAM_DQM0"
+    },
+    {
+      "pin": "U1:170",
+      "kind": "net_port_bi",
+      "net": "SDRAM_DQM1"
+    }
+  ],
+  "rules": {
+    "avoidTitleBlock": true,
+    "avoidPinFanout": true,
+    "staggerLabels": true,
+    "offsetRange": [
+      18,
+      180
+    ],
+    "offsetStep": 6,
+    "minLabelGap": 12
+  }
+}

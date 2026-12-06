@@ -1,0 +1,5 @@
+[mcp_servers.keysight-ads]
+command = "C:\\path\\to\\CAE-Agent-Hub\\MCP\\ADS\\.venv\\Scripts\\python.exe"
+args = ["-m", "ads_mcp"]
+cwd = "C:\\path\\to\\CAE-Agent-Hub\\MCP\\ADS"
+env = { ADS_INSTALL_ROOT = "C:\\Program Files\\Keysight\\ADS2026_Update1", ADS_MCP_BRIDGE_CONFIG = "C:\\path\\to\\CAE-Agent-Hub\\MCP\\ADS\\.runtime\\bridge_config.json", PYTHONUTF8 = "1" }

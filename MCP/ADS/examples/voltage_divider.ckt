@@ -1,0 +1,28 @@
+; Top Design: "run_schematic_lib:voltage_divider:schematic"
+; Netlisted using Hierarchy Policy: "Standard_ic"
+
+Options ResourceUsage=yes UseNutmegFormat=no EnableOptim=no TopDesignName="run_schematic_lib:voltage_divider:schematic" DcopOutputNodeVoltages=yes DcopOutputPinCurrents=yes DcopOutputAllSweepPoints=no DcopOutputDcopType=0
+R:R1  in out R=50 Ohm Noise=yes
+R:R2  out 0 R=10 Ohm Noise=yes
+V_Source:SRC1  in 0 Type="V_DC" Vdc=1.0 V SaveCurrent=1
+DC:DC1 StatusLevel=2 DevOpPtLevel=0 UseFiniteDiff=no PrintOpPoint=no Restart=1 \
+OutputPlan="DC1_Output"
+
+OutputPlan:DC1_Output \
+    Type="Output" \
+    UseNodeNestLevel=yes \
+    NodeNestLevel=2 \
+    UseEquationNestLevel=yes \
+    EquationNestLevel=2 \
+    UseSavedEquationNestLevel=yes \
+    SavedEquationNestLevel=2 \
+    UseDeviceCurrentNestLevel=no \
+    DeviceCurrentNestLevel=0 \
+    DeviceCurrentDeviceType="All" \
+    DeviceCurrentSymSyntax=yes \
+    UseCurrentNestLevel=yes \
+    CurrentNestLevel=999 \
+    UseDeviceVoltageNestLevel=no \
+    DeviceVoltageNestLevel=0 \
+    DeviceVoltageDeviceType="All"
+

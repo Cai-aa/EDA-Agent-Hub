@@ -1,0 +1,9 @@
+{
+  "host": "127.0.0.1",
+  "port": 48326,
+  "token": "replace-with-a-long-random-token",
+  "workspace_root": "C:\\path\\to\\CAE-Agent-Hub\\MCP\\ADS\\workspace",
+  "timeout": 60,
+  "max_message_bytes": 16777216
+}
+

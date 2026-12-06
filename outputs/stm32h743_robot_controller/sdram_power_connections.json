@@ -1,0 +1,26 @@
+{
+  "connections": [
+    {"pin":"U2:1","kind":"power","net":"+3V3"},
+    {"pin":"U2:3","kind":"power","net":"+3V3"},
+    {"pin":"U2:9","kind":"power","net":"+3V3"},
+    {"pin":"U2:14","kind":"power","net":"+3V3"},
+    {"pin":"U2:27","kind":"power","net":"+3V3"},
+    {"pin":"U2:43","kind":"power","net":"+3V3"},
+    {"pin":"U2:49","kind":"power","net":"+3V3"},
+    {"pin":"U2:6","kind":"ground","net":"GND"},
+    {"pin":"U2:12","kind":"ground","net":"GND"},
+    {"pin":"U2:28","kind":"ground","net":"GND"},
+    {"pin":"U2:41","kind":"ground","net":"GND"},
+    {"pin":"U2:46","kind":"ground","net":"GND"},
+    {"pin":"U2:52","kind":"ground","net":"GND"},
+    {"pin":"U2:54","kind":"ground","net":"GND"}
+  ],
+  "rules": {
+    "avoidTitleBlock": true,
+    "avoidPinFanout": true,
+    "staggerLabels": true,
+    "offsetRange": [18, 100],
+    "offsetStep": 6,
+    "minLabelGap": 12
+  }
+}
