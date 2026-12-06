@@ -28,7 +28,7 @@
 
 - 本轮探测显示，Codex 注册的 `mcp_servers.kicad` 指向 `E:/Code/CAE-Agent-Hub/MCP/KiCAD-MCP-Server/dist/index.js`。本地包为 `kicad-mcp` 2.7.0，标注 MIT。配置的 CLI 回报 10.0.1，伴随沙箱内创建文档目录的权限提示，未执行项目检查。只读工具 `get_backend_state` 和 `check_kicad_ui` 回报 SWIG 后端、IPC 未连接、UI 未运行、未加载工程或板。这套后端可用来做第一轮调用对照。建议用官方已发布的 10.0.8 建立新的 Windows 基准，并保留 10.0.1 的兼容性记录。 [KiCad 10.0.8 发布公告](https://www.kicad.org/blog/2026/10/KiCad-10.0.8-Release/)
 - 本地 `sync_schematic_to_board` 实现以 `(ref, pad)` 匹配网表，直接保存 PCB 文件，未匹配的焊盘保持原状态。一般同步场景需要单独验证，尤其是原理图把已连接的引脚改为 NC 或改接另一个网络时。建议比较完整的保存前后引脚网络映射、KiCad 一致性报告和无关对象。源码位于 `E:/Code/CAE-Agent-Hub/MCP/KiCAD-MCP-Server/python/commands/schematic_handlers.py:3182`。
-- `MCP/easyeda-agent/README.md` 已有结构化动作、确定性执行与验收、按电路块构建的流程，可以复用动作设计及证据返回方式。工作区已有的电源模块案例记录可参考。本轮在 `outputs` 中只找到相关历史文章和 CAD 产物，未找到其原生 KiCad 工程。 [EasyEDA 实现说明](../MCP/easyeda-agent/README.md#L23) · [历史电源模块案例](../outputs/wechat_article_ai_pcb_nx/AI自动完成PCB电路设计和对应外壳三维建模设计.md#L11)
+- 历史电源模块案例可作为工作流参考。调研时在 `outputs` 中找到了相关的文章和 CAD 产物，原生 KiCad 工程待补充。 [历史电源模块案例](../outputs/wechat_article_ai_pcb_nx/AI自动完成PCB电路设计和对应外壳三维建模设计.md#L11)
 
 ## 第一版实施与验收
 

@@ -6,12 +6,11 @@
 | --- | --- |
 | KiCad | 实时绘制原理图、PCB 布局走线、设计审查、BOM 和制造包。[中文](MCP/KiCad/README.zh-CN.md) · [English](MCP/KiCad/README.md) |
 | Keysight ADS | ADS 桌面连接、电路和版图操作、仿真任务与结果检查。[中文](MCP/ADS/README.zh-CN.md) · [English](MCP/ADS/README.md) |
-| EasyEDA Agent | 嘉立创 EDA 专业版的 CLI 和 MCP，固定到上游版本。[上游项目](https://github.com/zhoushoujianwork/easyeda-agent) |
 
 ## 获取项目 / Clone
 
 ```powershell
-git clone --recurse-submodules https://github.com/Cai-aa/EDA-Agent-Hub.git
+git clone https://github.com/Cai-aa/EDA-Agent-Hub.git
 ```
 
 各模块的 README 提供依赖安装、桌面应用连接和 MCP 客户端配置。 / See each module's README for its dependencies, desktop connection and MCP client configuration.
