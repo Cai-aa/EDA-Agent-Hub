@@ -11,7 +11,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import cli, ipc, live_schematic
+from . import cli, ipc, live_schematic, session
 from .fabrication import audit_bom as run_bom_audit
 from .fabrication import build_fabrication_package as create_fabrication_package
 from .project import Project, footprint_rows, patch_footprint, patch_value, revision, write_candidate
@@ -24,7 +24,9 @@ server = MCPServer(
     version="0.4.0",
     instructions=(
         "For a live walkthrough, use the bound editor tools sequentially and send one visible "
-        "edit per call. Save explicitly when the resulting design is ready for native checks."
+        "edit per call. Live editor tools attach to a matching running KiCad session or "
+        "automatically launch the local KiCad editor when auto-launch is enabled. "
+        "Save explicitly when the resulting design is ready for native checks."
     ),
 )
 Limit = Annotated[int, Field(ge=1, le=100)]
@@ -81,7 +83,7 @@ def _tool(function):
 
 @_tool
 def get_kicad_environment(project_file: str) -> dict[str, Any]:
-    """Check the configured CLI and Python IPC binding without opening the GUI."""
+    """Check the configured CLI, Python IPC binding, and local editor discovery without opening the GUI."""
     project = _open(project_file)
     try:
         binding = version("kicad-python")
@@ -92,10 +94,21 @@ def get_kicad_environment(project_file: str) -> dict[str, Any]:
         supports_live_schematic = hasattr(KiCad, "get_schematic")
     except ImportError:
         supports_live_schematic = False
+    editors: dict[str, str | None] = {}
+    for kind in ("pcb", "schematic"):
+        try:
+            editors[kind] = str(session.editor_executable(kind))
+        except ValueError:
+            editors[kind] = None
     return {
         "project": str(project.file), "cli": cli.executable(),
         "cli_version": cli.version(project.workspace), "ipc_binding_version": binding,
         "binding_supports_live_schematic": supports_live_schematic,
+        "auto_launch_enabled": session.auto_launch_enabled(),
+        "pcb_editor": editors["pcb"],
+        "schematic_editor": editors["schematic"],
+        "running_kicad_processes": len(session.running_kicad_processes()),
+        "active_ipc_sockets": session.active_sockets(),
     }
 
 
@@ -172,6 +185,16 @@ def build_fabrication_package(
 ) -> dict[str, Any]:
     """Check saved ERC/DRC and parity, then create a local manufacturing ZIP if the checks allow it."""
     return create_fabrication_package(_open(project_file), manufacturer_field, mpn_field, limit, source_revision)
+
+
+@_tool
+def connect_live_editor(
+    project_file: str,
+    document: Literal["pcb", "schematic"] = "pcb",
+    auto_launch: bool | None = None,
+) -> dict[str, Any]:
+    """Connect to the open KiCad editor for this project, automatically launching KiCad if needed."""
+    return ipc.connect_editor(_open(project_file), document, auto_launch=auto_launch)
 
 
 @_tool

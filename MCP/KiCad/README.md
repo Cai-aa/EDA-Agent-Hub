@@ -24,7 +24,12 @@ KICAD_MCP_WORKSPACE = 'E:\Designs'
 KICAD_MCP_CLI = 'C:\Program Files\KiCad\10.0\bin\kicad-cli.exe'
 ~~~
 
-Restart the MCP client after updating the configuration. For live tools, enable **Enable KiCad API** in KiCad preferences and open the target project in PCB Editor. For multiple instances, set the intended instance's official `KICAD_API_SOCKET` in the MCP environment. Each live tool verifies the open board path against the project.
+Restart the MCP client after updating the configuration. When calling live tools (or `connect_live_editor` directly), the server first probes running KiCad IPC sessions: if the target document is already open, it attaches directly; if KiCad is not running, or is running without the target document open (such as only the Project Manager or another project), it automatically ensures `api.enable_server` is `true` in the matching version's `kicad_common.json`, launches the matching local editor (`pcbnew` or `eeschema`) on the target file, and waits until IPC is ready (using an isolated temporary socket directory when another KiCad instance already holds the default socket). Optional environment variables:
+
+- `KICAD_MCP_AUTO_LAUNCH`: Defaults to `true`; set to `false` to disable automatic launch.
+- `KICAD_MCP_LAUNCH_TIMEOUT`: Defaults to `30` seconds to wait for a newly launched editor's IPC readiness.
+- `KICAD_MCP_PCB_EDITOR` / `KICAD_MCP_SCH_EDITOR`: Optional explicit overrides for `pcbnew` / `eeschema` paths (derived from `KICAD_MCP_CLI` by default).
+- `KICAD_MCP_PCB_SOCKET` / `KICAD_MCP_SCH_SOCKET` / `KICAD_API_SOCKET`: Pin a specific IPC endpoint; pinned sockets do not trigger GUI auto-launch. Every live tool verifies the open document path against the requested project.
 
 ## Draw in the editor
 
@@ -79,7 +84,7 @@ $env:KICAD_MCP_TEST_CLI = 'C:\Program Files\KiCad\10.0\bin\kicad-cli.exe'
 
 The native test opens a fresh stdio MCP session and runs KiCad against a temporary test project. The file-edit and workspace tests also run without KiCad.
 
-`tests/test_live_workflow.py` runs against the native IPC server. Set `KICAD_MCP_IPC_TEST_CLI` for the PCB case and `KICAD_MCP_IPC_TEST_SCHEMATIC=1` to enable the schematic case with the development SDK. Use `KICAD_MCP_IPC_DEVICE_LIBRARY` to point a lite build to an existing `Device.kicad_sym` file.
+`tests/test_live_workflow.py` runs against the native IPC server. Set `KICAD_MCP_IPC_TEST_CLI` for the headless PCB case and `KICAD_MCP_IPC_TEST_SCHEMATIC=1` to enable the schematic case with the development SDK. Set `KICAD_MCP_GUI_TEST_CLI` to run the live GUI auto-launch, reuse, and multi-project test cases. Use `KICAD_MCP_IPC_DEVICE_LIBRARY` to point a lite build to an existing `Device.kicad_sym` file.
 
 ## Implementation sources
 

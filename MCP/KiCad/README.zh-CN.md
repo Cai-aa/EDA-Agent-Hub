@@ -24,7 +24,12 @@ KICAD_MCP_WORKSPACE = 'E:\Designs'
 KICAD_MCP_CLI = 'C:\Program Files\KiCad\10.0\bin\kicad-cli.exe'
 ~~~
 
-重启 MCP 客户端后生效。使用实时工具时，在 KiCad 的插件偏好设置中启用 **Enable KiCad API**，然后在 PCB 编辑器中打开目标工程。多实例环境可通过 `KICAD_API_SOCKET` 指定目标实例。服务会核对打开的 PCB 路径。
+重启 MCP 客户端后生效。使用实时工具（或显式调用 `connect_live_editor`）时，服务会先探测本机已运行的 KiCad IPC 会话：若目标工程已打开则直接连接；若本机尚未启动 KiCad，或当前 KiCad 打开的是其他工程 / 仅打开了工程管理器，则默认自动检查并启用对应版本 `kicad_common.json` 中的 `api.enable_server`，拉起同版本编辑器打开目标文档并等待 IPC 就绪后连接（已有实例占用默认 socket 时自动使用隔离的临时 socket 目录避免冲突）。可通过环境变量调整行为：
+
+- `KICAD_MCP_AUTO_LAUNCH`：默认 `true`，设为 `false` 禁用自动拉起。
+- `KICAD_MCP_LAUNCH_TIMEOUT`：默认 `30`（秒），等待拉起编辑器 IPC 就绪的超时时间。
+- `KICAD_MCP_PCB_EDITOR` / `KICAD_MCP_SCH_EDITOR`：可选显式指定 `pcbnew` / `eeschema` 路径，默认从 `KICAD_MCP_CLI` 同目录推导。
+- `KICAD_MCP_PCB_SOCKET` / `KICAD_MCP_SCH_SOCKET` / `KICAD_API_SOCKET`：多实例或无头模式下显式绑定目标 IPC 地址；显式绑定时不会额外拉起 GUI。服务始终会核对打开的文档路径。
 
 ## 实时绘制
 
@@ -79,6 +84,6 @@ $env:KICAD_MCP_TEST_CLI = 'C:\Program Files\KiCad\10.0\bin\kicad-cli.exe'
 
 原生测试使用独立的 stdio MCP 会话和临时 KiCad 工程。文件修改及路径约束测试可离线运行。
 
-`tests/test_live_workflow.py` 用真实的 KiCad IPC 核验放置、连线、封装移动、加线及显式保存。设置 `KICAD_MCP_IPC_TEST_CLI` 指向新版 CLI 后可运行 PCB 用例。再设置 `KICAD_MCP_IPC_TEST_SCHEMATIC=1` 可运行原理图用例。轻量版还可通过 `KICAD_MCP_IPC_DEVICE_LIBRARY` 指向现有的 `Device.kicad_sym`。桌面验收也通过同版的 Eeschema 和 PCB 编辑器运行了 MCP 放符号、连线、移动和画铜线。
+`tests/test_live_workflow.py` 用真实的 KiCad IPC 核验放置、连线、封装移动、加线及显式保存。设置 `KICAD_MCP_IPC_TEST_CLI` 指向新版 CLI 后可运行无头 PCB 用例，再设置 `KICAD_MCP_IPC_TEST_SCHEMATIC=1` 可运行原理图用例；设置 `KICAD_MCP_GUI_TEST_CLI` 可运行实机 GUI 自动拉起、直连复用与多工程切换用例。轻量版还可通过 `KICAD_MCP_IPC_DEVICE_LIBRARY` 指向现有的 `Device.kicad_sym`。桌面验收也通过同版的 Eeschema 和 PCB 编辑器运行了 MCP 放符号、连线、移动和画铜线。
 
 实现依据 KiCad 的公开接口与文件规范。IPC 使用官方 MIT 许可的 `kicad-python`，CLI 使用单独安装的 KiCad。 [官方接口与依赖清单](README.md#implementation-sources)

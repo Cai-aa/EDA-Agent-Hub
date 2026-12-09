@@ -1,4 +1,6 @@
+import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -7,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from kicad_agent_mcp import cli, ipc, live_schematic
+from kicad_agent_mcp import cli, ipc, live_schematic, session
 from kicad_agent_mcp.project import Project
 from test_workflow import FOOTPRINT, write_review_fixture
 
@@ -107,3 +109,120 @@ class NativeLiveStepTests(unittest.TestCase):
                     {("R1", "2"), ("R2", "2")} <= {(n.get("ref"), n.get("pin")) for n in net.findall("node")}
                     for net in native_nets.findall("./nets/net")
                 ))
+
+
+@unittest.skipUnless(os.environ.get("KICAD_MCP_GUI_TEST_CLI"), "KiCad GUI auto-launch test CLI not configured")
+class NativeGuiAutoLaunchTests(unittest.TestCase):
+    def _cleanup_pids(self, before_pids: set[int]) -> None:
+        after = {proc["pid"] for proc in session.running_kicad_processes()}
+        for pid in sorted(after - before_pids):
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+            else:
+                subprocess.run(["kill", "-TERM", str(pid)], capture_output=True)
+        if after - before_pids:
+            time.sleep(1.5)
+        session._launched_processes[:] = [proc for proc in session._launched_processes if proc.poll() is None]
+
+    def test_pcb_cold_launch_direct_reuse_and_second_project(self):
+        cli_binary = os.environ["KICAD_MCP_GUI_TEST_CLI"]
+        before_pids = {proc["pid"] for proc in session.running_kicad_processes()}
+        session._session_sockets.clear()
+        root = Path(tempfile.mkdtemp(prefix="kicad-gui-pcb-"))
+        try:
+            proj1 = Project.open(root, str(write_review_fixture(root / "p1", "NET_A")))
+            proj2 = Project.open(root, str(write_review_fixture(root / "p2", "NET_B")))
+            cfg_home = root / "cfg"
+            series = session.kicad_config_series(root, Path(cli_binary).parent / "pcbnew.exe")
+            self.assertIsNotNone(series)
+            src_cfg_dir = session.kicad_common_config_path(series).parent
+            dst_cfg_dir = cfg_home / series
+            if src_cfg_dir.is_dir():
+                shutil.copytree(src_cfg_dir, dst_cfg_dir)
+            else:
+                dst_cfg_dir.mkdir(parents=True)
+            cfg_file = dst_cfg_dir / "kicad_common.json"
+            data = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.is_file() else {}
+            data.setdefault("api", {})["enable_server"] = False
+            cfg_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+            env_patch = {
+                "KICAD_MCP_CLI": cli_binary,
+                "KICAD_CONFIG_HOME": str(cfg_home),
+                "KICAD_MCP_AUTO_LAUNCH": "true",
+                "KICAD_MCP_LAUNCH_TIMEOUT": "45",
+            }
+            for key in ("KICAD_MCP_PCB_SOCKET", "KICAD_MCP_SCH_SOCKET", "KICAD_API_SOCKET"):
+                env_patch[key] = ""
+
+            with patch.dict(os.environ, env_patch):
+                first = ipc.connect_editor(proj1, "pcb")
+                self.assertTrue(first["connected"])
+                self.assertTrue(first["launched"])
+                self.assertTrue(first["api_config_updated"])
+                self.assertTrue(json.loads(cfg_file.read_text(encoding="utf-8"))["api"]["enable_server"])
+
+                board1 = ipc.live_board(proj1, "M2", 10)
+                self.assertEqual(board1["matched_footprints"], 1)
+
+                reused = ipc.connect_editor(proj1, "pcb")
+                self.assertFalse(reused["launched"])
+                self.assertEqual(reused["socket"], first["socket"])
+
+                second = ipc.connect_editor(proj2, "pcb")
+                self.assertTrue(second["connected"])
+                self.assertTrue(second["launched"])
+                self.assertNotEqual(second["socket"], first["socket"])
+
+                board2 = ipc.live_board(proj2, "M2", 10)
+                self.assertEqual(board2["matched_footprints"], 1)
+                self.assertEqual(ipc.live_board(proj1, "M2", 10)["matched_footprints"], 1)
+        finally:
+            self._cleanup_pids(before_pids)
+            session._session_sockets.clear()
+            shutil.rmtree(root, ignore_errors=True)
+
+    @unittest.skipUnless(os.environ.get("KICAD_MCP_IPC_TEST_SCHEMATIC"), "Development schematic binding not configured")
+    def test_schematic_auto_launch_and_inspect(self):
+        cli_binary = os.environ["KICAD_MCP_GUI_TEST_CLI"]
+        before_pids = {proc["pid"] for proc in session.running_kicad_processes()}
+        session._session_sockets.clear()
+        root = Path(tempfile.mkdtemp(prefix="kicad-gui-sch-"))
+        try:
+            proj = Project.open(root, str(write_review_fixture(root / "s1", "NET_A")))
+            cfg_home = root / "cfg"
+            series = session.kicad_config_series(root, Path(cli_binary).parent / "eeschema.exe")
+            self.assertIsNotNone(series)
+            src_cfg_dir = session.kicad_common_config_path(series).parent
+            dst_cfg_dir = cfg_home / series
+            if src_cfg_dir.is_dir():
+                shutil.copytree(src_cfg_dir, dst_cfg_dir)
+            else:
+                dst_cfg_dir.mkdir(parents=True)
+            cfg_file = dst_cfg_dir / "kicad_common.json"
+            data = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.is_file() else {}
+            data.setdefault("api", {})["enable_server"] = False
+            cfg_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+            env_patch = {
+                "KICAD_MCP_CLI": cli_binary,
+                "KICAD_CONFIG_HOME": str(cfg_home),
+                "KICAD_MCP_AUTO_LAUNCH": "true",
+                "KICAD_MCP_LAUNCH_TIMEOUT": "45",
+            }
+            for key in ("KICAD_MCP_PCB_SOCKET", "KICAD_MCP_SCH_SOCKET", "KICAD_API_SOCKET"):
+                env_patch[key] = ""
+
+            with patch.dict(os.environ, env_patch):
+                first = ipc.connect_editor(proj, "schematic")
+                self.assertTrue(first["connected"])
+                self.assertTrue(first["launched"])
+                self.assertTrue(first["api_config_updated"])
+                sch = live_schematic.inspect_schematic(proj, 10, "M2")
+                self.assertEqual(sch["matched_symbols"], 1)
+                reused = ipc.connect_editor(proj, "schematic")
+                self.assertFalse(reused["launched"])
+        finally:
+            self._cleanup_pids(before_pids)
+            session._session_sockets.clear()
+            shutil.rmtree(root, ignore_errors=True)
