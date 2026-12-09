@@ -160,8 +160,13 @@ class NativeWorkflowTests(unittest.TestCase):
             async with stdio_client(command) as (reader, writer):
                 async with ClientSession(reader, writer) as session:
                     await session.initialize()
-                    self.assertIn("stage_project_change", [t.name for t in (await session.list_tools()).tools])
+                    tool_names = [t.name for t in (await session.list_tools()).tools]
+                    self.assertIn("stage_project_change", tool_names)
+                    self.assertIn("connect_live_editor", tool_names)
                     project_args = {"project_file": project.name}
+                    env_info = await self.call(session, "get_kicad_environment", project_args)
+                    self.assertTrue(env_info["auto_launch_enabled"])
+                    self.assertIn("active_ipc_sockets", env_info)
                     payload = await self.call(session, "inspect_project", project_args)
                     self.assertEqual(payload["pcb"]["footprints"][0]["uuid"], FOOTPRINT)
                     self.assertEqual(payload["schematic"]["symbols"][0]["uuid"], SYMBOL)

@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from contextlib import contextmanager
 from decimal import Decimal
-from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING
 
 from .project import Project, coordinate, patch_footprint
+from .session import close_connection, connect_session
 
 if TYPE_CHECKING:
     from kipy.board_types import FootprintInstance
@@ -18,32 +17,37 @@ editor_lock = RLock()
 
 
 @contextmanager
-def attached(project: Project, kind: str):
-    expected = project.document(kind)
+def attached(project: Project, kind: str, auto_launch: bool | None = None):
+    session = connect_session(project, kind, auto_launch=auto_launch)
     try:
-        from kipy import KiCad
-    except ImportError as exc:
-        raise ValueError("Install the KiCad IPC Python binding") from exc
-
-    try:
-        socket = os.environ.get(f"KICAD_MCP_{'PCB' if kind == 'pcb' else 'SCH'}_SOCKET")
-        if socket and not socket.startswith("ipc://"):
-            socket = f"ipc://{socket}"
-        connection = KiCad(socket_path=socket, client_name="eda-agent-hub-kicad", timeout_ms=5000)
-        connection.ping()
-        if kind == "schematic" and not hasattr(connection, "get_schematic"):
-            raise ValueError("Live schematic edits require the KiCad 11 development IPC binding")
-        editor = connection.get_board() if kind == "pcb" else connection.get_schematic()
-        live_path = Path(editor.name)
-        if not live_path.is_absolute():
-            live_path = Path(connection.get_project(editor.document).path) / live_path
-        if not live_path.is_absolute() or live_path.resolve() != expected:
-            raise ValueError(f"KiCad's open {kind} does not match the requested project: {live_path}")
-        yield connection, editor, expected
+        yield session.connection, session.editor, session.document
     except ValueError:
         raise
     except Exception as exc:
         raise ValueError(f"KiCad {kind} IPC request failed: {exc}") from exc
+    finally:
+        close_connection(session.connection)
+
+
+def connect_editor(project: Project, kind: str, auto_launch: bool | None = None) -> dict:
+    with editor_lock:
+        session = connect_session(project, kind, auto_launch=auto_launch)
+        try:
+            kicad_version = session.connection.get_version().full_version
+        except Exception as exc:
+            raise ValueError(f"KiCad {kind} IPC request failed: {exc}") from exc
+        finally:
+            close_connection(session.connection)
+        return {
+            "document": str(session.document),
+            "kind": kind,
+            "source": "live_ipc",
+            "connected": True,
+            "launched": session.launched,
+            "socket": session.socket,
+            "kicad_version": kicad_version,
+            "api_config_updated": session.api_config_updated,
+        }
 
 
 def live_board(project: Project, reference: str, limit: int, select_uuid: str | None = None) -> dict:
