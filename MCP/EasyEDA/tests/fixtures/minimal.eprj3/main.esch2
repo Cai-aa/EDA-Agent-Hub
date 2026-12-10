@@ -1,0 +1,8 @@
+["DOCHEAD",{"id":"page-a","format_version":"fixture-1","title":"Power"}]
+["COMPONENT",{"id":"c1","reference":"R1","unit_id":"1","properties":{"value":"10k"},"x":"25.4","y":"0","unit":"mm","origin":"document","axis":"y_up"}]
+["PIN",{"id":"p1","component":"c1","pin":"1","unit_id":"1","net":"VCC","x":"25.4","y":"0","unit":"mm","origin":"document","axis":"y_up"}]
+["PIN",{"id":"p2","component":"c1","pin":"2","unit_id":"1","net":"GND","x":"27.94","y":"0","unit":"mm","origin":"document","axis":"y_up"}]
+["NET",{"id":"n1","net_name":"VCC","endpoints":[{"component":"c1","pin":"1","unit":"1"}]}]
+["DOCHEAD",{"id":"page-b","format_version":"fixture-1","title":"Secondary"}]
+["COMPONENT",{"id":"c1","reference":"R1","unit_id":"2","properties":{"value":"100k"}}]
+["PIN",{"id":"p1","component":"c1","pin":"1","unit_id":"2","net":"AUX"}]

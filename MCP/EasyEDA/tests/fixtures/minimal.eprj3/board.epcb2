@@ -1,0 +1,2 @@
+["DOCHEAD",{"id":"board-1","format_version":"fixture-1"}]
+["PAD",{"id":"pad-1","component":"c1","pin":"1","unit_id":"1","net":"VCC","x":"1000","y":"0","unit":"mil","origin":"board","axis":"y_down"}]

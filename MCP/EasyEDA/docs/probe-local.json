@@ -1,0 +1,23 @@
+{
+  "observed_at": "2026-12-10T09:54:27.644243+00:00",
+  "scope": "Passive discovery and official help/search/doc only; no --mcp, GUI or project operation",
+  "gateway": "unverified_v2",
+  "native_live": "unverified",
+  "status": "unverified",
+  "installations": [
+    {
+      "exe": "G:\\Program Files\\lceda-pro\\lceda-pro.exe",
+      "product": "JLCEDA Pro",
+      "build": "3.2.186",
+      "exe_sha256": "136036811ae7743f5afe2cab9e31027de9844fb213b6ce9b64a26d7d43f90225",
+      "identity": "official_name_candidate_not_signature_attestation"
+    }
+  ],
+  "platform": "Windows",
+  "mode": "read_only",
+  "note": "Passive discovery only; filenames are not cryptographic publisher verification",
+  "error": {
+    "code": "UNSUPPORTED_CAPABILITY",
+    "message": "Passive build metadata does not establish native CLI baseline V4.1.70+; no process launched"
+  }
+}
