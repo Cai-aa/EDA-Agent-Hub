@@ -47,7 +47,7 @@ async def smoke() -> None:
                 await client.initialize()
                 tools = await client.list_tools()
                 resources = await client.list_resources()
-                assert len(tools.tools) == 16
+                assert len(tools.tools) == 19
                 assert {str(item.uri) for item in resources.resources} == {"easyeda://capabilities", "easyeda://agent-instructions"}
                 for uri in ("easyeda://capabilities", "easyeda://agent-instructions"):
                     resource = await client.read_resource(uri)
@@ -75,8 +75,15 @@ async def smoke() -> None:
                 assert denied_value["error"]["code"] == "UNSUPPORTED_CAPABILITY"
                 rejected = await client.call_tool("easyeda_inspect_project", {**bound, "js": "evil"})
                 assert rejected.is_error
+                request = {**bound, "preview_id": "not-a-preview", "target_digest": "wrong", "base_revision": "wrong", "confirm": True}
+                for name in ("easyeda_apply_change", "easyeda_save_and_verify"):
+                    rejected_write = await client.call_tool(name, request)
+                    value = rejected_write.structured_content or json.loads(rejected_write.content[0].text)
+                    assert value["error"]["code"] == "READ_ONLY_MODE"
+                coerced = await client.call_tool("easyeda_apply_change", {**request, "confirm": "true"})
+                assert coerced.is_error
         assert manifest(fixture, options) == baseline
-        print("stdio_ok=true tools=16 resources=2 offline_read_only=true source_unchanged=true")
+        print("stdio_ok=true tools=19 resources=2 offline_read_only=true source_unchanged=true writes_denied=true strict_confirm=true")
 
 
 if __name__ == "__main__":

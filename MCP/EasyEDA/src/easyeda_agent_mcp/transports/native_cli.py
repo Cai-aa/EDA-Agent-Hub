@@ -119,15 +119,39 @@ class NativeCLI:
         if kind not in {"api", "format"}:
             raise EdaError("INVALID_ARGUMENT", "Documentation kind must be api or format")
         # Discover nested syntax rather than guessing commands from version numbers.
-        if not re.search(r"(?m)^\s*doc\s", self.help()):
+        if not re.search(r"(?m)^\s*doc/?\s", self.help()):
             raise EdaError("UNSUPPORTED_CAPABILITY", "Help does not advertise the doc command")
         doc_help = self._run(["doc", "--help"])
         if not re.search(rf"(?m)^\s*{kind}\s", doc_help):
             raise EdaError("UNSUPPORTED_CAPABILITY", "Documentation subcommand is unverified")
         leaf = self._run(["doc", kind, "--help"])
-        if not re.search(rf"doc\s+{kind}\s+<(?:symbol|name|path|query)>", leaf, re.I):
-            raise EdaError("UNSUPPORTED_CAPABILITY", "Documentation symbol syntax is unverified")
-        return self._run(["doc", kind, symbol])
+        if "--class-name <value>" in leaf:
+            # Measured JLCEDA 4.1.128 contract: namespace class and optional method,
+            # not the positional-symbol syntax used by the early fake profile.
+            parts = symbol.removeprefix("eda.").split(".")
+            if len(parts) > (2 if kind == "api" else 1):
+                raise EdaError("INVALID_ARGUMENT", "Expected a class/type and optional API method")
+            name = parts[0]
+            if kind == "api" and name and name[0].islower():
+                prefix, separator, suffix = name.partition("_")
+                name = prefix.upper() + separator + suffix if separator else name[0].upper() + name[1:]
+            args = ["doc", kind, "--class-name", name]
+            if len(parts) == 2:
+                if "--method-name <value>" not in leaf:
+                    raise EdaError("UNSUPPORTED_CAPABILITY", "API method narrowing was not advertised")
+                args += ["--method-name", parts[1]]
+            return self._run(args)
+        if re.search(rf"doc\s+{kind}\s+<(?:symbol|name|path|query)>", leaf, re.I):
+            return self._run(["doc", kind, symbol])
+        raise EdaError("UNSUPPORTED_CAPABILITY", "Documentation symbol syntax is unverified")
+
+    def mcp_help(self) -> str:
+        if not re.search(r"(?<!\w)--mcp\b", self.help()):
+            raise EdaError("UNSUPPORTED_CAPABILITY", "CLI does not advertise native MCP")
+        text = self._run(["--mcp", "--help"])
+        if not re.search(r"--mcp\s+stdio\b", text):
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Native MCP stdio launch syntax is unverified")
+        return text
 
     def probe(self) -> dict:
         install = dict(self.installation)
@@ -138,7 +162,8 @@ class NativeCLI:
         stages = {"help": {"status": "available", "sha256": hashlib.sha256(help_text.encode()).hexdigest()}}
         for name, call in (("search", lambda: self.search("sch_Netlist")),
                            ("doc_api", lambda: self.doc("eda.sch_Netlist")),
-                           ("doc_format", lambda: self.doc("esch2", "format"))):
+                           ("doc_format", lambda: self.doc("TDocHead", "format")),
+                           ("mcp_help", self.mcp_help)):
             try:
                 text = call()
                 stages[name] = {"status": "available", "sha256": hashlib.sha256(text.encode()).hexdigest(),
@@ -152,7 +177,7 @@ class NativeCLI:
                   "save_barrier": "unverified", "canvas_barrier": "unverified",
                   "fresh_reload": "unverified", "targeted_write": "unsupported",
                   "gateway": "unverified_v2", "mcp_launched": False,
-                  "note": "Only help/search/doc executed; doc presence does not prove live capability"}
+                  "note": "Only help/search/doc/--mcp --help executed; no MCP server launched; documentation is not live capability"}
         if self.settings.cache_root:
             root = self.settings.cache_root
             within(root, root.parent, must_exist=False)

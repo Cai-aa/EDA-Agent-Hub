@@ -8,7 +8,8 @@ EXPECTED_TOOLS = {
     "easyeda_detect_environment", "easyeda_get_capabilities", "easyeda_list_sessions", "easyeda_list_documents",
     "easyeda_bind_target", "easyeda_search_docs", "easyeda_get_api_doc", "easyeda_inspect_project",
     "easyeda_inspect_document", "easyeda_inspect_pins", "easyeda_search_library", "easyeda_inspect_library_device",
-    "easyeda_query_schematic_nets", "easyeda_check_design", "easyeda_compare_designs", "easyeda_review_design"}
+    "easyeda_query_schematic_nets", "easyeda_check_design", "easyeda_compare_designs", "easyeda_review_design",
+    "easyeda_preview_change", "easyeda_apply_change", "easyeda_save_and_verify"}
 
 
 def test_discoverability_and_closed_write_surface():

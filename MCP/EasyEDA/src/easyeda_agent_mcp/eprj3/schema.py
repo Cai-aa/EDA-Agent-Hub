@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from decimal import Decimal, DecimalException, localcontext
 from ..models import EdaError
 
@@ -37,21 +38,46 @@ def geometry(payload: dict) -> tuple[dict, bool]:
                 and bool(result.get("origin")) and result.get("axis") in ("y_up", "y_down"))
     if scale:
         for key in ("x", "y", "width", "height"):
-            if key in result:
+            if key in result and result[key] is not None:
                 result[key] = _number(result[key], scale)
         if "points" in result:
             if not isinstance(result["points"], list) or any(not isinstance(p, list) or len(p) != 2 for p in result["points"]):
                 raise EdaError("CHECK_ERROR", "Points must be coordinate pairs")
             result["points"] = [[_number(v, scale) for v in p] for p in result["points"]]
         result["unit"] = "mm"
-    if "rotation" in result:
+    if "rotation" in result and result["rotation"] is not None:
         result["rotation"] = _number(result["rotation"], Decimal(1))
     # No assumption of raw-unit scale, origin or y-axis orientation.
     return result, complete
 
 
 def entity(record) -> tuple[dict, bool]:
-    payload = record.payload or {}
+    payload = dict(record.payload or {})
+    if record.dialect == "vendor":
+        # Authority: doc format TSchBase / TYAxisDirection on 4.1.128.
+        # Do not infer PCB geometry from schematic units or infer wiring from LINEs.
+        if record.document_kind in {"SCH_PAGE", "SYMBOL", "SIMULATION"} and record.kind in {"COMPONENT", "PIN", "ATTR", "LINE"}:
+            payload.update(unit="in", origin="native_document", axis="y_up" if payload.get("yAxisDirection") == "up" else "y_down")
+            if record.kind == "LINE":
+                payload["points"] = [[_number(payload[k], Decimal("0.01")) for k in pair]
+                                     for pair in (("startX", "startY"), ("endX", "endY"))]
+            for key in ("x", "y", "width", "height"):
+                if key in payload and payload[key] is not None:
+                    payload[key] = _number(payload[key], Decimal("0.01"))
+        if record.kind == "COMPONENT" and "partId" in payload:
+            payload["unit_id"] = payload["partId"]
+        if record.kind == "PAD_NET":
+            keyed = json.loads(record.entity_id)
+            payload.update(component=keyed[1], pin=keyed[2], pad_local_id=keyed[3])
+            if isinstance(payload.get("padNet"), str):
+                payload["net"] = payload["padNet"]
+        if record.kind == "ATTR":
+            if payload.get("key") == "NET" and isinstance(payload.get("value"), str):
+                payload["net"] = payload["value"]
+            # ATTR parentId is not necessarily a component: preserve it, do not
+            # manufacture a component or pin identity from an untyped parent.
+            if payload.get("key") == "Designator" and isinstance(payload.get("value"), str) and payload["value"]:
+                payload["reference"] = payload["value"]
     for key in IDENTITY:
         if key in payload and (not isinstance(payload[key], str) or len(payload[key]) > 512 or not payload[key]):
             raise EdaError("CHECK_ERROR", "Semantic identity fields must be bounded nonempty strings")

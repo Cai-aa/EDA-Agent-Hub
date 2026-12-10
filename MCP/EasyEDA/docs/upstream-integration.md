@@ -7,17 +7,21 @@
 | Repository `MCP/KiCad/` | setuptools/src-layout, typed MCPServer tools, revision and review vocabulary | read existing local pyproject/server/review patterns; no dependency or code changes |
 | Repository `MCP/ADS/` | MCP resources, stdio smoke-client and mock contract testing pattern | read local server/stdio_smoke/tests; no ADS bridge protocol reuse |
 | Provided EasyEDA architecture research report | architecture/module split and staged capability requirements | read complete report; the four final user decisions supersede its old recommendation for external approval/copy-only writes |
-| Official local JLCEDA desktop metadata | installation/build/hash diagnostics | Windows JLCEDA 3.2.186; not a live V4 protocol test; compatibility.md records the initial legacy help timeout |
-| Official `eda.sch_Netlist` concept | exclusive authoritative connectivity source | no fetched proprietary API bodies, guessed implementation or copied vendor library |
+| Official local JLCEDA desktop metadata/CLI/MCP | installation/build/hash, targeted API/format contracts, real wire and persistence calibration | Windows 4.1.128.eafc08c8 live-tested; historical 3.2.186 help timeout retained in compatibility.md |
+| Official targeted API/format docs and disposable native exports | Source/pin/netlist/check/wait signatures, real header/object format, sanitized test specimen | no full documentation corpus or vendor runtime implementation imported; built-in standard-library data fragments remain in the native fixture and are explicitly identified in its PROVENANCE.md |
 | `zhoushoujianwork/easyeda-agent` installed discovery Skill | understand separation from existing Go CLI/daemon ecosystem | metadata states 1.5.2/MIT; not independently audited; no source, Skill text, connector, example, fixture or submodule imported |
 | `hyl64/jlcmcp`, official Run API Gateway | architectural context for optional V2 bridge only | no version selected, license/protocol **unverified**; no code/package downloaded or copied |
 
-This package, its tests, fixtures and workflow reference prose were independently
-written for this repository. **Zero GPL/AGPL/unknown-license upstream code was
-copied, vendored, transpiled or linked into the new runtime.** Reading a project
-name or architecture idea is not authorization to reuse its implementation.
-Self-owned fixture schema is explicitly not presented as an official vendor
-specification. Do not redistribute actual customer projects as fixtures.
+The runtime, tests, historical fixture-1 schema and workflow prose were independently
+written for this repository. **No third-party vendor runtime, GPL/AGPL or unknown-
+license implementation was copied, vendored, transpiled or linked into the runtime.**
+The new native-format fixture is different: it is a minimized/sanitized disposable
+test design exported by the official editor, including small system-library
+symbol/footprint/device data fragments. These are data, not independently authored
+vendor assets or a fully licensed library distribution; review redistribution rights
+before wider publication. Fixture provenance states this limitation explicitly.
+Do not redistribute customer projects. Targeted installed-app inspection was used
+to diagnose manifest layout/bootstrap behavior, not to import implementation code.
 
 The project does not bundle or depend on the unrelated third-party `easyeda`
 command, does not restore the removed `MCP/easyeda-agent` submodule and does not

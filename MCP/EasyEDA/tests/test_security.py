@@ -48,8 +48,9 @@ def test_every_mutating_effect_refused_even_with_confirmation(name):
 
 
 def test_persistence_closed():
-    with pytest.raises(EdaError, match="closed"):
+    with pytest.raises(EdaError) as error:
         save_and_verify(confirm=True)
+    assert error.value.code == "READ_ONLY_MODE"
 
 
 def test_no_unknown_operations():
@@ -63,6 +64,8 @@ def test_no_implicit_workspace_and_mode(monkeypatch):
     with pytest.raises(EdaError):
         Settings.from_environment().require_workspace()
     monkeypatch.setenv("EASYEDA_MCP_MODE", "controlled_write")
+    assert Settings.from_environment().mode == "controlled_write"
+    monkeypatch.setenv("EASYEDA_MCP_MODE", "arbitrary_write")
     with pytest.raises(EdaError) as error:
         Settings.from_environment()
     assert error.value.code == "READ_ONLY_MODE"

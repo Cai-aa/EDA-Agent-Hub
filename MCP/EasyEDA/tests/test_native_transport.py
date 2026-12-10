@@ -2,7 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 import sys
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 import pytest
 from easyeda_agent_mcp.environment import detect_environment
 from easyeda_agent_mcp.models import EdaError, Target
@@ -45,6 +45,8 @@ def test_three_stage_probe_no_mcp_or_write(tmp_path):
         calls.append(args)
         if args == ["--help"]:
             return "EasyEDA Pro V4.1.118\n --search <query>\n --mcp\n doc Documentation\n"
+        if args == ["--mcp", "--help"]:
+            return "Usage: lceda-pro --mcp stdio"
         if args == ["doc", "--help"]:
             return " api API docs\n format Format docs\n"
         if args[-1] == "--help":
@@ -107,7 +109,9 @@ def test_native_target_readback_and_epoch():
         target = Target(project_id="p", document_id="d", session_id="s", connection_epoch=transport.epoch, transport="native")
         async def wrong(*args):
             return {"target": {"document_id": "wrong"}, "revision": "1", "complete": True}
-        transport.call = wrong
+        transport.connect = AsyncMock()
+        transport.vendor_profile = True
+        transport._vendor_read = wrong
         with pytest.raises(EdaError) as error:
             await transport.read("inspect_document", target, {})
         assert error.value.code == "TARGET_MISMATCH"
@@ -124,19 +128,19 @@ def test_child_real_jsonrpc_handshake_and_fixed_whitelist(tmp_path):
     async def scenario():
         original = asyncio.create_subprocess_exec
         transport = ChildMCPTransport(Settings(native_mcp=True, timeout=5))
-        transport.cli._installation = {"exe": str(tmp_path / "lceda-pro.exe")}
+        transport.cli._installation = {"exe": str(tmp_path / "lceda-pro.exe"), "build": "4.1.128"}
         transport.cli._help = "--mcp"
         async def spawn(*args, **kwargs):
-            assert args == (str(tmp_path / "lceda-pro.exe"), "--mcp")
+            assert args == (str(tmp_path / "lceda-pro.exe"), "--mcp", "stdio")
             return await original(sys.executable, str(fixture), **kwargs)
         with patch("asyncio.create_subprocess_exec", side_effect=spawn):
             try:
                 result = await transport.list_sessions()
                 assert result["sessions"][0]["session_id"] == "fake-session"
-                assert transport.tools == {"list_sessions"}
-                with pytest.raises(EdaError) as error:
-                    await transport.list_documents("fake-session")
-                assert error.value.code == "UNSUPPORTED_CAPABILITY"
+                assert transport.tools == PROFILE
+                docs = await transport.list_documents("fake-session")
+                assert docs["documents"][0]["document_id"] == "fake-page"
+                assert docs["project_id"] == "fake-project"
             finally:
                 await transport.close()
     asyncio.run(scenario())

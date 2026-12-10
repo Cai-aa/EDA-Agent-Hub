@@ -1,78 +1,110 @@
-# Offline record coverage and limits
+# Saved project format: measured subset and conservative limits
 
-## Input and evidence
+## Native folder layout
 
-A `.eprj3` directory, confined to `EASYEDA_MCP_WORKSPACE`, containing line-oriented
-UTF-8 `.esch2`, `.epcb2`, `.epan2` documents. One JSON array per nonblank line; the
-first item is the record type. A final valid JSON line need not end in newline;
-truncated JSON is rejected. DOCHEAD is required before other records and starts
-a new scope. Empty/non-record JSON, duplicate JSON keys, nonfinite numbers and
-duplicate scoped entity/document IDs are rejected with CHECK_ERROR.
+A real folder project contains exactly one `.eprj3` **JSON manifest file**. Its
+containing directory need not end in .eprj3. `project_path` accepts that manifest
+path, its directory, and historical named fixture directories. Everything remains
+inside EASYEDA_MCP_WORKSPACE; archives, encrypted containers and Standard JSON
+are unsupported. Discovery without a project argument stays one-level/bounded;
+pass an explicit manifest/project path for a normally named native folder.
 
-This is **not** an archive importer, complete proprietary schema reverse-engineer,
-Standard JSON reader, encrypted project decoder or design writer. Every result
-is `source=offline_records`, `authoritative=false`. Complete means coverage of the
-recognized subset, never native connectivity or native DRC certification.
+Measured files include `sch/<schematic>/<page>.esch2`, schematic `.ecfg`,
+`pcb/<name>.epcb2`, `panel/<name>.epan2`. All files, including unparsed assets and
+the JSON manifest, are included in sorted size/path/content SHA-256 revisions.
 
-## Fixture-verified semantic subset
+## Real native record grammar
 
-Self-owned test schema `fixture-1` (not a vendor format-version declaration):
+4.1.128 writes a stream of document segments:
+
+```text
+{"type":"DOCHEAD","ticket":6}||{"docType":"SCH_PAGE","uuid":"page","client":"client","editVersion":"4.1.128"}|
+{"type":"COMPONENT","ticket":7,"id":"component"}||{"partId":"part","x":100,"y":100,"rotation":0,"isMirror":false,"attrs":{},"yAxisDirection":"up"}|
+{"type":"ATTR","ticket":8,"id":"deleted-attribute"}|||
+```
+
+`||` separates two JSON values; `|` + LF terminates a record. Parsing the first JSON
+value before the delimiter avoids breaking payload strings containing pipes.
+Native saved `.epan2/.epcb2/.ecfg` were also observed with the last **complete JSON
+record lacking its final pipe/newline**. This EOF case is accepted; partial JSON or
+an unterminated middle record is not.
+
+- DOCHEAD has **no outer id**. Its payload uuid gives scope; docType is a separate
+  domain identity. Do not confuse document version (often timestamp/source version)
+  with editVersion (writer build).
+- Outer id is preserved, not constrained to random hex: singleton names, compound
+  IDs and JSON-array-string keyed IDs occur. Doc UUIDs may contain `_$`, `~`, `@`.
+- Empty payload is a **deletion atom**, not an empty component or malformed JSON.
+  It retains raw provenance and is excluded from live semantic entities.
+- Header metadata/tickets remain in raw records. Duplicate scoped IDs/history
+  requiring a full consistency resolver are rejected rather than arbitrarily
+  selecting a clock winner. This parser is not a CRDT merge engine.
+- Duplicate JSON keys, nonfinite/excessive coordinates, duplicate document IDs,
+  record-before-DOCHEAD and malformed/truncated JSON fail closed.
+
+## Measured semantics (editVersion 4.1.128)
+
+- COMPONENT/ATTR/PIN object data retain properties and actual header IDs.
+  Component partId is subpart identity. ATTR Designator is a static reference;
+  ATTR parentId is **not always a component** (it may identify PIN, PART, WIRE...).
+  Symbol-pin ATTR data is not automatically promoted to schematic endpoints.
+- Native schematic coordinates are **0.01 inch** (0.254 mm per unit), documented
+  by TSchBase. COMPONENT/PIN/ATTR and measured LINE endpoint geometry normalize to
+  mm strings. yAxisDirection `up` is retained as y_up; absent/other marker is the
+  documented native down convention. No silent Y flip or origin relocation.
+- LINE startX/startY/endX/endY become a two-point geometric polyline. A LINE being
+  visually adjacent to a pin is never interpreted as actual electrical connection.
+- ATTR key `NET` supplies only a static declared network.
+- PCB PAD_NET uses the documented **outer id string**
+  `["PAD_NET",componentId,padNumber,localPadId]`; those identities do not also live
+  in the payload. `padNet` is a static declared net. Malformed/unrecognized keyed
+  layouts remain opaque. Local pad ID is not treated as a standalone global ID.
+- Nullable attribute positions/rotation are normal native data, not invalid
+  numbers. Component attrs may contain per-key JSON strings or null inheritance;
+  they are preserved without pretending to resolve all library inheritance.
+
+Unknown types (including many PCB rules/layers/shapes), unknown writer builds and
+uncertified positional payloads are retained **opaque** with complete raw content,
+file/line/scope/type and SHA-256. PCB geometry units are not inferred from the
+schematic domain. Full vendor/library/positional schemas are **not certified**;
+real fixture snapshots intentionally remain incomplete.
+
+The sanitized `native-4.1.128.eprj3` fixture came from disposable native sessions:
+three schematic resistors, real Source pin endpoints connected as MCP_TEST,
+a PCB footprint and panel. Title-block/user/blob data were removed; selected
+metadata was replaced. It is a minimal format/integration specimen, not a customer
+project or a full redistributable vendor library. See fixture PROVENANCE.md.
+
+## Historical self-owned fixture dialect
+
+The old fixture-1 arrays remain supported for regression testing:
 
 ```json
 ["DOCHEAD", {"id":"page-a", "format_version":"fixture-1"}]
-["COMPONENT", {"id":"c1", "reference":"R1", "unit_id":"1", "properties":{"value":"10k"}}]
-["PIN", {"id":"p1", "component":"c1", "pin":"1", "unit_id":"1", "net":"VCC"}]
+["COMPONENT", {"id":"c1", "reference":"R1", "unit_id":"1", "x":1, "y":2, "unit":"mm", "origin":"document", "axis":"y_up"}]
 ```
 
-Known record labels: DOCHEAD, COMPONENT, PIN, WIRE, NET, ATTR, PAD, TRACK, VIA,
-BOARD, PANEL. For a `[TYPE, object]` payload, `id`/`uuid` gives stable identity;
-page/reference/component/pin/unit_id are identity properties. x/y/width/height/
-rotation/points/unit/origin/axis are geometry. net/net_name/endpoints are static
-network declarations; remaining payload properties are preserved as properties.
-This is intentionally conservative: actual vendor positional field meanings are
-**not inferred from this self-owned example**.
+They are **not the actual 4.1.128 wire format**. `[TYPE,object]` has an intentionally
+small semantic schema; `[TYPE,"id",...]` and native `header||[...]` positional
+layouts remain opaque. No vendor positional slot meanings were inferred from a
+self-owned fixture. Without a verified ID, legacy segments use ordinal scopes.
 
-- Unknown types retain full parsed raw content, file/line/scope/type and raw line
-  SHA-256 as **opaque**, marking coverage incomplete.
-- Known types with positional arrays (e.g. `["COMPONENT","id",...]`) are also
-  **opaque**, not mis-decoded with guessed field offsets.
-- An unverified/missing DOCHEAD format version marks the whole snapshot incomplete.
-- Without an explicit header ID a segment receives an ordinal scope; reorder
-  equivalence across such unknown segments is not guaranteed.
-- Explicit mm/mil/in coordinates normalize via Decimal strings to mm; raw or
-  missing scale is retained and marks geometry incomplete. Origin and axis are
-  retained, never silently transformed. Rotation is numeric, not unit-converted.
-- No pin-net inference from line intersections, anchors or coordinates; unknown
-  connectivity stays unknown, not NC.
+## Diff and revisions
 
-## Diff
+Stable IDs match within relative-file/document/type scope; unambiguous scoped
+reference/component/pin/unit fallbacks come next. Nonunique fallbacks are ambiguous,
+not proximity matches. Property/identity/geometry/static-network/opaque differences
+remain separate. Entity and endpoint membership reorder is not an ECO. Header
+clock changes alone do not change recognized engineering entities; opaque changes
+may conservatively include writer metadata noise. Empty subset diff is not proof
+of complete electrical equivalence.
 
-Within `(relative file, DOCHEAD scope, record type)`, stable IDs match first.
-Unmatched components may match by scoped reference+unit; pins/pads require
-component+pin+unit. Nonunique fallback groups yield `ambiguous`. Stable-ID changes
-alone do not create property edits after an unambiguous fallback match. Scope
-identity includes page/document, preventing repeated R1/1 in another page/unit
-from being silently paired.
+Read-before/after manifests and cross-project checks reject ordinary input drift
+with SOURCE_CHANGED. No mixed-revision engineering result or parse cache is used.
+Defaults: 256,000 bytes/line, 16 MB/file, 64 MB/project, 100,000 records, 500 files/
+bounded directories and depth 32. Result overflow is RESULT_TOO_LARGE, never silent
+sampling. Offline APIs never write source; outputs are source=offline_records,
+authoritative=false, not native connectivity or DRC/NC certification.
 
-Property/geometry/identity/static-network differences are separate. Endpoint
-membership order is normalized, and reordering entities/unknown records in a
-segment does not create false changes. Unknown raw content changes are reported
-only as opaque changes. A semantically empty diff with incomplete coverage is
-**not proof of complete electrical equivalence**.
-
-## Revision and resource protection
-
-All files (including unparsed assets) have size/path/content SHA-256 in a sorted
-manifest. Source is checked before/after parsing and again across combined diff
-reads. Added/deleted/modified files cause SOURCE_CHANGED. Record provenance hashes
-are raw-byte hashes; semantic equality does not require equal source revision.
-
-Defaults: 256,000 bytes/line; 16,000,000 bytes/file; 64,000,000 bytes/project;
-100,000 records; 500 files and bounded directory enumeration; depth 32 for JSON
-and project subdirectories. Larger documents are rejected, not silently sampled.
-MCP results are capped at 512,000 bytes; document/pin results page at most 200
-items. Source file content is never changed and no parse cache is written.
-
-The manifest/path checks are not an OS-level defense against a malicious process
-swapping file handles in the same user's account; that threat requires stronger
-filesystem isolation. They detect ordinary source drift and Agent path escape.
+These filesystem checks are not an OS-level defense against a same-user attacker
+swapping directory handles; stronger isolation is needed for that threat.

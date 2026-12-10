@@ -6,8 +6,10 @@ inspect_pins requires a component identity. Static pin declarations may be stale
 incomplete or absent; do not treat an empty list as a pinless device.
 
 Native search_library/inspect_library_device may read symbol/footprint IDs,
-versions and true pin/pad mapping only when a verified profile exists. Do not
-invent a footprint from a device name or place/download a component in MVP.
+and real symbol geometry on the measured profile. Full placement pin-pad mapping
+remains unverified: do not invent a footprint or enable place_component from a
+search result alone. For the two certified V1 changes load edit.md; never use raw
+upstream invoke or GUI to bypass the controlled tool boundary.
 
 Use easyeda_query_schematic_nets only for official eda.sch_Netlist. If unavailable,
 report a connectivity evidence gap and use offline comparison only for static

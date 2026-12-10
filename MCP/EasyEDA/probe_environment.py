@@ -13,7 +13,7 @@ from easyeda_agent_mcp.transports.native_cli import NativeCLI
 
 def probe(settings: Settings) -> dict:
     report = {"observed_at": datetime.now(timezone.utc).isoformat(),
-              "scope": "Passive discovery and official help/search/doc only; no --mcp, GUI or project operation",
+              "scope": "Passive discovery, help/search/targeted doc and --mcp --help only; no MCP server, GUI or project operation",
               "gateway": "unverified_v2", "native_live": "unverified"}
     try:
         environment = detect_environment(settings)

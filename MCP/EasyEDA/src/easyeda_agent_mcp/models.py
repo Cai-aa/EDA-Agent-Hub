@@ -32,7 +32,7 @@ class Capabilities(StrictModel):
     product: str = "unknown"
     build: str = "unverified"
     transport: str = "offline"
-    mode: Literal["read_only"] = "read_only"
+    mode: Literal["read_only", "controlled_write"] = "read_only"
     native_netlist: str = "unverified"
     source_async: str = "unverified"
     save_barrier: str = "unverified"
@@ -55,7 +55,8 @@ class Endpoint(StrictModel):
 
 
 class PinExpectation(Endpoint):
-    net: str = Field(min_length=1, max_length=512)
+    # Vendor JLCEDA netlists encode an explicitly unassigned pin as "".
+    net: str = Field(min_length=0, max_length=512)
 
 
 class Evidence(StrictModel):

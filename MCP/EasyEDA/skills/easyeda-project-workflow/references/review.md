@@ -19,5 +19,12 @@ make an otherwise matched review incomplete; unavailable sch_Netlist makes revie
 unavailable. Offline declarations can support a static diff, not a replacement
 native ERC/DRC or authoritative pin match.
 
+Optional baseline accepts a previous complete same-project/document/transport
+review with identical expectation scope. Delta separates historical, introduced
+and resolved findings, including individual primitives inside aggregate DRC results.
+Truncated/paginated/unavailable baselines or current checks are incomplete, never a
+pass. Baseline data cannot authorize editing or suppress a current error.
+Vendor net="" denotes an unassigned network, not a guessed No-Connect.
+
 Report the requested scope and remaining gaps. Passing selected expectations is
 not a complete functional review, DFM pass or fabrication approval.

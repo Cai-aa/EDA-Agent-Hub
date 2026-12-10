@@ -11,8 +11,33 @@ from .settings import Settings
 
 def project_path(value: str, settings: Settings) -> Path:
     root = within(value, settings.require_workspace())
-    if not root.is_dir() or root.suffix.lower() != ".eprj3":
-        raise EdaError("UNSUPPORTED_FORMAT", "Expected a workspace-local .eprj3 directory, not an archive")
+    if root.is_file() and root.suffix.lower() == ".eprj3":
+        root = within(root.parent, settings.require_workspace())
+    if not root.is_dir():
+        raise EdaError("UNSUPPORTED_FORMAT", "Expected a workspace-local folder project, not an archive")
+    manifests = []
+    for i, child in enumerate(root.iterdir()):
+        if i >= settings.max_files:
+            raise EdaError("RESULT_TOO_LARGE", "Project root entry limit exceeded")
+        if child.suffix.lower() == ".eprj3" and within(child, settings.require_workspace()).is_file():
+            manifests.append(child)
+    if len(manifests) > 1 or (root.suffix.lower() != ".eprj3" and len(manifests) != 1):
+        raise EdaError("UNSUPPORTED_FORMAT", "A folder project requires exactly one .eprj3 manifest file")
+    if manifests:
+        from .eprj3.records import _pairs, check_depth
+        path = manifests[0]
+        with path.open("rb") as stream:
+            content = stream.read(settings.max_file_bytes + 1)
+        if len(content) > settings.max_file_bytes:
+            raise EdaError("RESULT_TOO_LARGE", "Project manifest byte limit exceeded")
+        try:
+            data = json.loads(content.decode("utf-8-sig"), object_pairs_hook=_pairs,
+                              parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite")))
+            check_depth(data, settings.max_depth)
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            raise EdaError("UNSUPPORTED_FORMAT", "Native .eprj3 is a JSON manifest, not an archive/binary container") from exc
+        if not isinstance(data, dict):
+            raise EdaError("UNSUPPORTED_FORMAT", "Native project manifest must be an object")
     return root
 
 

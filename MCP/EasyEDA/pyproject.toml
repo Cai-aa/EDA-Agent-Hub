@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "eda-agent-hub-easyeda"
 version = "0.1.0"
-description = "Read-only EasyEDA Pro / JLCEDA Pro MCP diagnostics and offline design review"
+description = "Read-only-default EasyEDA Pro MCP review and preview-confirmed native controlled updates"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["mcp>=2.0,<3", "pydantic>=2.0,<3"]

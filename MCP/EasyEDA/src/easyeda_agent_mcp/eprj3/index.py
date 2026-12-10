@@ -37,9 +37,9 @@ def load_project(value: str, settings: Settings) -> Snapshot:
         entities = []
         seen = set()
         limitations = {"Offline declarations are not authoritative connectivity or native ERC/DRC",
-                       "Object-payload semantic subset is fixture-verified, vendor positional schemas are opaque"}
+                       "Vendor header/object subset is measured on 4.1.128; positional/unknown records remain opaque"}
         complete = True
-        document_files = [item for item in files if Path(item["path"]).suffix.lower() in {".esch2", ".epcb2", ".epan2"}]
+        document_files = [item for item in files if Path(item["path"]).suffix.lower() in {".esch2", ".epcb2", ".epan2", ".ecfg"}]
         if not document_files:
             complete = False
             limitations.add("No supported document files found")
@@ -49,17 +49,21 @@ def load_project(value: str, settings: Settings) -> Snapshot:
                     raise EdaError("RESULT_TOO_LARGE", "Project record count limit exceeded")
                 records.append(record)
                 if record.kind == "DOCHEAD":
-                    if not record.payload or record.payload.get("format_version") != "fixture-1":
+                    if not record.payload or (record.payload.get("format_version") != "fixture-1"
+                            and (record.dialect != "vendor" or record.opaque)):
                         complete = False
                         limitations.add("DOCHEAD format version is unverified; semantic subset only")
                     documents.append({"document_id": f"{record.file}#{record.scope}", "scope": record.scope,
-                                      "kind": Path(record.file).suffix[1:], "file": record.file,
+                                      "kind": record.document_kind or Path(record.file).suffix[1:], "file": record.file,
                                       "metadata": record.payload or {}, "opaque": record.opaque})
                 if record.entity_id and record.kind != "DOCHEAD":
                     key = record.file, record.scope, record.entity_id
                     if key in seen:
                         raise EdaError("CHECK_ERROR", "Duplicate entity ID within one document scope")
                     seen.add(key)
+                if record.deleted:
+                    # Deletion atoms retain provenance, but are not live engineering entities.
+                    continue
                 if record.opaque:
                     complete = False
                     limitations.add(f"Opaque record coverage: {record.kind}")

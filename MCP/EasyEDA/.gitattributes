@@ -1,0 +1,2 @@
+# Native and regression record fixtures must preserve the measured LF format.
+tests/fixtures/** text eol=lf

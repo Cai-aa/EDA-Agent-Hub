@@ -1,168 +1,204 @@
 # EasyEDA integration architecture
 
-## Product decisions (override earlier research recommendations)
+## Decisions and mode boundary
 
-1. M0.1–M0.5 is a **read-only** MVP: native diagnostics/authoritative-netlist
-   review and offline `.eprj3` parsing/semantic diff. No design writes, save,
-   reload, page activation, solve, installation or permission changes.
-2. Future native controlled writes require fully probed **V4.1.118+**. V4.1.70+
-   is a candidate read-only baseline, not blanket API certification; Gateway
-   environments unlock capabilities individually after verification.
-3. Core remains Python. **Optional pinned-version Node Bridge** and official
-   Gateway integration are V2, together with external routing/full manufacturing
-   packages. No Node package or network discovery dependency in MVP.
-4. V1 uses **MCP `confirm=true` to edit the current project directly**. No external
-   independent approval service or disposable-copy-only restriction is required.
-   It must still bind `preview_id`, target document and baseline revision and
-   complete **save → Barrier → reload → fresh readback**. A preview is not itself
-   approval. `confirm=true` never enables writes in this MVP.
+1. Independent Python package; no imports, dependency or source changes in KiCad
+   or ADS. Optional pinned Node/Gateway, routing and manufacturing remain V2.
+2. Default `EASYEDA_MCP_MODE=read_only`. Explicit `controlled_write` enables only
+   registered V1 actions after a per-target capability check on a certified build.
+   Policy baseline is fully probed V4.1.118+; only 4.1.128.eafc08c8 is measured here.
+3. **MCP confirm=true may edit the current project directly**. No separate approval
+   service and no disposable-copy-only requirement; previews are not approval.
+4. Every write binds immutable operation hash, target digest, saved/live revision,
+   connection epoch, expiry, single-use state and a project/document serial lock.
+   Expiry is rechecked after preflight and inside the native template immediately
+   before dispatch, not only when the apply request first arrives.
+5. Execution, persistence, verification and engineering checks remain independent.
+   Successful apply never means saved or DRC passed. Timeout means OUTCOME_UNKNOWN,
+   with no automatic retries, reconnection, GUI or cross-transport fallback.
 
-## Boundaries
+## Layers
 
 ```text
-MCP stdio client
-  -> MCPServer typed tools/resources
-  -> closed operation/effect policy + explicit session/document binding
-  -> NativeCLI help/search/doc             (syntax-gated, bounded)
-  -> ChildMCPTransport fixed readonly map   (opt-in, fail-closed descriptors)
-  -> OfflineTransport -> streaming records -> index -> diff
-  -> source/revision/coverage + scoped review -> bounded result
+strict MCP tools (19) / resources (2)
+  -> settings + closed effect registry + exact target binding
+  -> NativeCLI (passive-gated help/search/targeted docs)
+  -> ChildMCPTransport -> measured native128 fixed source templates
+  -> OfflineTransport -> bounded native/fixture records -> semantic index/diff
+  -> authoritative netlist / native check / scoped Delta review
+  -> ChangeManager: preview -> guarded apply -> persist + fresh full-atom verify
 ```
-
-Independent src-layout setuptools package, no imports from KiCad or ADS and no
-shared Hub framework. Existing packages and dependencies are not changed.
 
 | Module | Responsibility |
 |---|---|
-| `settings` | explicit workspace, fixed readonly mode, transport and limits |
-| `environment` | official-name candidate discovery, passive versions, executable hash |
-| `security` | path sandbox, bounds, documentation input validation, redaction |
-| `models` | strict target/capabilities/evidence/endpoint contracts and stable errors |
-| `operations` | typed effect registry; every non-read/non-bind action rejected |
-| `session` | enumerated sessions/documents, opaque binding IDs, transport/epoch identity |
-| `project` | bounded complete file manifest and SHA-256 revision |
-| `transports/native_cli` | passive-version gate, fixed help/search/doc argv and process bounds |
-| `transports/child_mcp` | bounded internal JSON-RPC, exact read-only descriptor profile |
-| `transports/offline` | saved-file evidence only; no native library/netlist/check substitution |
-| `eprj3/records,schema,index` | line reader, conservative semantic subset, segmented index |
-| `library,schematic,pcb` | domain reads; sch_Netlist authority rule |
-| `diff,review` | semantics and evidence-based review, not geometric connectivity guessing |
-| `persistence` | **disabled V1 contracts** and separated completion states |
+| settings/environment | explicit workspace/mode/opt-in; passive executable/version/hash discovery |
+| security/models/operations | path and size bounds, strict schemas, typed effects/errors |
+| session | enumerated identity, opaque binding, exact transport/epoch and observed local path |
+| transports/native_cli | fixed diagnostic argv, no shell, bounded subprocess output/deadline |
+| transports/child_mcp | bounded JSON-RPC, exact native identity/schema, no generic agent forwarding |
+| transports/native128 | measured static templates and explicit envelope/netlist normalization |
+| eprj3/records,schema,index | header/object + legacy fixture parsing, scopes, opaque provenance, units |
+| project/diff | complete file hash manifests, ordinary drift detection, scoped semantic comparison |
+| library/schematic/pcb | domain authority rules; unsupported native PCB profile stays closed |
+| review | requested pin checks + native check completeness + optional baseline Delta |
+| persistence | immutable plans, single-writer/fence state, target and full-atom persistence verification |
 
-## Native introspection and compatibility
+## Native wire calibration
 
-Discovery never starts any application. Explicit executable configuration wins;
-Windows uninstall InstallLocation and PE product version, macOS `.app` metadata,
-PATH and known install paths are read passively. Basenames are constrained to
-`lceda-pro`/`easyeda-pro`; generic `easyeda`, Windows command scripts and foreign
-suffixes are not run. Filename/registry provenance is not a signature guarantee;
-configured local executables are trusted dependencies, not hostile plugins.
+Discovery is passive. Explicit absolute EASYEDA_MCP_CLI wins; official basenames,
+Windows uninstall/PE, macOS bundle metadata and PATH candidates are considered.
+Unverified/pre-V4.1.70 builds do not execute help. Actual help syntax gates search
+and targeted docs (`doc api/format --class-name`, optional API --method-name).
+Optional diagnostic cache is build/executable-hash partitioned, never authorization.
 
-To meet the no-GUI probe boundary, native `--help` is refused for missing or
-pre-V4.1.70 passive versions. This was added after an initial legacy `--help`
-timeout; see `docs/compatibility.md` for the complete evidence/limitation.
-Help must verify search syntax; nested help must verify targeted doc commands.
-No full documentation corpus is returned: public tools page text, probe retains
-small excerpts/hashes. Optional explicit cache writes are partitioned by
-product/build/executable hash and never used as authorization.
+Native MCP is separate `EASYEDA_MCP_NATIVE_MCP=1` opt-in. The exact passive build is
+checked **before** spawning `--mcp stdio`; initialize must identify JLCEDA Pro
+4.1.128.eafc08c8 with measured help/discover/call schemas. The old hypothetical
+readonly descriptors are not accepted. Those generic upstream tools are never
+registered downstream. Agent arguments cannot select a method, command path,
+source string, code file, executable or shell. Only package-owned templates use
+`invoke`, with target/operation values passed as a JSON args object.
 
-The official `--mcp` child is **separate opt-in**, not a probe side effect. Its
-stdio JSON-RPC frame length, nesting, request deadline and notification count
-are bounded before processing. Descriptors must match the exact fixed tool name,
-parameter key set, closed object schema and readonly/non-destructive annotations.
-No generic JS, eval, execute-API, command or client-selectable tool forwarding.
-The current map is a **self-owned internal adapter profile**, fake-tested only;
-there is no claim that a real official V4 server advertises those names/signatures.
-If the host only exposes arbitrary-JS execution, this MVP deliberately refuses it.
-A future verified build-specific adapter must document exact upstream evidence.
+Protocol frames, depth, request lifetime, whitespace/notifications and total
+result bytes are bounded. CLI `{ok,value,logs,durationMs}` and MCP `{ok,path,data}`
+are different envelopes. Source `{ok,value}` is checked at the known method result,
+not recursively inside project properties. `error`, command-looking net names and
+other design text are data. Failure/timeout/pending is never a successful read.
+A dead child invalidates its epoch and cannot silently reconnect. Parent-server
+lifespan shutdown closes the private native child.
 
-Reads require exact bound target echo, nonempty revision and complete evidence.
-Nested `success=false`, errors, malformed JSON and asynchronous pending results
-are not success. Unknown async polling/Barrier methods are never guessed.
-Disconnect invalidates epoch; no automatic retry/reconnect/cross-transport fallback.
-Tool discovery alone does not set live netlist/Source/Barrier capability to available.
+Native enumeration does not activate pages. Schematic Source calls use explicit
+projectId/schematicName/pageName; every invocation additionally verifies current
+project/page and its parent project. No unsupported reader activates a document
+or pretends another project's result belongs to the binding. Local paths come
+only from actual session enumeration, never fabricated cloud paths.
 
-## Offline parser, revisions and diff
+The read snapshot includes current-page Source components/real pins and official
+project netlist. Its digest scopes live reads/checks. **This is not a full drawing
+snapshot**; native PCB/panel engineering readers remain unsupported. V1 adds full
+file/atom manifests so preflight and persistence verification cover unrelated
+objects and opaque content too. Pure reads perform no save, reload or activation.
 
-Only workspace-contained `.eprj3` directories, not archives or encrypted/private
-containers. All files are manifest-hashed, document records streamed with limits:
-256 KB line, 16 MB file, 64 MB aggregate, 100,000 records, 500 files/directories and
-32 levels of JSON/directory nesting (settings contracts permit smaller test bounds).
-A file list/content drift across read, or across a two-project diff, raises
-`SOURCE_CHANGED`; no mixed-revision engineering report is returned.
+## Offline format and diff
 
-`DOCHEAD` starts each segment. Types/IDs and raw hashes retain file/line provenance.
-The fixture-verified object payload subset is intentionally small: unknown types,
-unknown DOCHEAD versions and vendor positional arrays remain incomplete/opaque
-where uninterpreted. Unknown raw records are preserved, not silently dropped.
-Duplicate JSON keys, document IDs and entity IDs within a page scope fail closed.
-Coordinate conversion requires explicit mm/mil/in; raw/missing scales remain
-unconverted and incomplete. Axis and origin are retained, never guessed.
-See `docs/offline-format.md` for the exact schema and non-certification caveat.
+The native folder format has one `.eprj3` JSON manifest inside a directory, not
+necessarily a directory whose name ends in .eprj3. Manifest paths and named fixture
+directories are accepted only within the explicit workspace. All files are hashed;
+`.esch2/.epcb2/.epan2/.ecfg` record streams are decoded with bounded line/file/
+project/record/directory/JSON limits. Read-before/after and cross-project drift
+invalidates a mixed-revision result.
 
-Diff matches stable ID in file/document/type scope, then reference or scoped
-component/pin/unit identities. Non-unique fallback candidates produce `ambiguous`,
-not arbitrary pairing. Reference identity matches do not turn a regenerated ID
-into an ECO. Properties, identity, geometry and static network declarations are
-separate changes. Endpoint membership order is normalized; entity/opaque record
-reordering is not semantic change. Unknown content changes are reported as
-opaque, never as invented electrical differences. Results always
-`authoritative=false`; unchanged parsed fields do not prove a complete design match
-when coverage is incomplete.
+Native rows are `header||payload|LF`, with a measured EOF exception for complete
+last JSON records lacking the trailing pipe. DOCHEAD has no outer id; payload uuid
+and docType define scope. Header id retains keyed/compound/nonhex identities.
+Empty payload is a deletion atom, not an empty component. Unknown or positional
+payloads stay opaque, with complete raw content and SHA-256 provenance. Duplicate
+history requiring a consistency resolver is conservatively rejected, not guessed
+by taking an arbitrary clock winner. Uncertified editVersion is incomplete/opaque.
 
-## Targeting and engineering evidence
+The measured semantic subset covers schematic component/attribute/pin geometry,
+LINE endpoint geometry and static NET attributes, plus keyed PCB PAD_NET identities.
+Schematic 0.01-inch units are explicit, and yAxisDirection up/down is retained;
+PCB units/other types are not inferred from schematic conventions. Pin numbers in
+symbol ATTR data are not automatically treated as scoped schematic endpoints.
+Library inheritance and arbitrary vendor records are not fully resolved offline.
 
-Binding is an in-memory server route and never activates editor pages. Omitted
-session/document is allowed only for a unique enumerated candidate. Project
-identity, selected document and connection epoch must agree. Explicit bindings
-cannot migrate between native/Gateway/offline. Native cloud identities must be
-explicitly enumerated/bound IDs; no fabricated local file path is assigned.
+Diff matches stable IDs in file/document/type scope, then unambiguous scoped
+reference/component/pin/unit fallbacks. Properties, identity, geometry and static
+network declarations stay distinct. Reorder is not change; nonunique fallback is
+ambiguous; opaque change is not an invented electrical ECO. Every offline result
+is authoritative=false; an empty subset diff never proves complete equivalence.
 
-Only `eda.sch_Netlist` with authoritative source, revision, target and complete
-coverage establishes actual pin networks. Review keys include page + component
-identity + pin number + unit. Findings use `matched`, `wrong_net`,
-`missing_endpoint`, `ambiguous_endpoint`. Incomplete input never creates missing
-pin/NC claims. Duplicate authoritative endpoints stay ambiguous even if their
-labels agree. A native check must have the same target/revision and complete
-coverage before a passing conclusion can be used.
+## Engineering authority and Delta
 
-Overall review states: `passed`, `findings`, `check_error`, `incomplete`,
-`unavailable`. A fully matched requested pin set without native checks is
-incomplete, not overall passed. Findings/error/missing coverage stay distinct.
-The disabled persistence contract separates execution, verification, persistence
-and engineering check states so later write success cannot imply saved/checked.
+Only official `eda.sch_Netlist.getNetlist('JLCEDA')` is connectivity authority. The
+measured JSON is version 2.0.0, `components` object, `pinInfoMap` (not hypothetical
+nets or pins arrays). Page endpoints are joined to real Source component Unique ID,
+subpart and actual pin membership. Missing/ambiguous associations are unsupported,
+not guessed. Vendor `net=""` is explicitly unassigned, not inferred No-Connect.
 
-## Safety and threat model
+Review keys are page/component/pin/unit. Endpoint statuses: matched, wrong_net,
+missing_endpoint, ambiguous_endpoint. Incomplete netlist never yields fabricated
+missing-pin/NC claims. Native check must match target/revision and full coverage;
+truncation/pagination cannot pass. Overall states remain passed/findings/
+check_error/incomplete/unavailable; no check means overall incomplete.
 
-- No shell in subprocess execution. Fixed commands/templates only; strings are
-  data, never code. No writable engineering transport method is exposed in MVP.
-- Resolve paths inside explicit workspace; reject traversal, UNC/device paths,
-  alternate streams, symbolic links and Windows reparse points (including internal
-  links). Reject link-bearing workspace ancestors. Read/hash before and after.
-- This is an Agent API boundary, not an OS sandbox against a malicious same-user
-  directory-handle swap, hostile configured executable or arbitrary shell access.
-- Stdout is MCP JSON-RPC only. Child stderr is discarded; process diagnostics do
-  not include design payloads. Documentation output redacts common credentials.
-  Explicit probe reports contain executable identity, not tokens or project data.
-- Result overflow is `RESULT_TOO_LARGE`, not silent truncation with a full-pass
-  claim. Document/pin reads paginate; probe/docs are individually bounded.
-- Stable errors include `UNSUPPORTED_CAPABILITY`, `TARGET_MISMATCH`,
-  `AMBIGUOUS_SESSION`, `SOURCE_CHANGED`, `READ_ONLY_MODE`, `RESULT_TOO_LARGE`,
-  `CHECK_ERROR`, `PATH_ESCAPE`, `INVALID_ARGUMENT`, `WORKSPACE_REQUIRED`.
+Optional baseline Delta requires the same project/document/transport and requested
+expectation scope, complete current/baseline checks, and no truncation. It separates
+historical, introduced and resolved findings; aggregate DRC primitives are compared
+individually. Baseline text is analysis data, never authorization or a reason to
+ignore a current engineering error.
 
-## V1 and V2 reservation
+## V1 state machine
 
-V1 `ApplyRequest(confirm=true, preview_id, target_digest, base_revision)` is a
-future *current-project* write contract. It must reject dirty/stale/changed target,
-expired preview, modified operation hash or changed connection/build before write.
-Save completion needs a real capability-probed Barrier, protected reload and fresh
-uncached readback. Timeouts require outcome investigation, not blind write retry;
-undo is not a transaction. `persistence.py` declares contracts but **has no write
-implementation**. MVP rejects the entire mutating effect category even if a client
-supplies future fields.
+```text
+previewed --expired/drift/tamper--> rejected (no write)
+    | controlled_write + strict confirm=true + fresh preflight + lock
+    v
+applying --timeout/disconnect/uncertain failure--> outcome_unknown [server-wide write fence]
+    |
+    v
+applied [persistence fence]
+    | explicit save -> disk wait/state -> canvas wait -> protected tab reload
+    | -> canvas wait -> fresh Source/netlist + every saved atom
+    +-- failure/mismatch --> persistence_unverified [write fence]
+    v
+verified (engineering check remains separate; consumed preview)
+```
 
-V2 bridge ownership: Python keeps policy/domain/review; pinned audited Node only
-adapts the official Run API Gateway. Loopback pairing, token/origin restrictions,
-ports/roles/handshake and browser restrictions must be measured, not inferred from
-ADS or a handshake string. No bridge version is selected until license/protocol
-review. No Node executable is installed/downloaded by this package.
+A preview is immutable internally and expires after five minutes, returning all
+bindings/hashes plus expected differences without editing the source. Apply
+rechecks combined full file/live revision and capability state, then the static
+invocation rechecks current target and full Source snapshot immediately before
+updating. Aliased bindings share a project/document lock, with server-wide write
+admission serialization so queued other-document writes cannot slip past a newly
+uncertain outcome. Unsettled edits also fence the entire project because atom
+verification uses a whole-project baseline; other projects may proceed only while
+no uncertain outcome exists anywhere in this server.
+
+Enabled actions: set_component_properties (bounded business properties; binding/
+identity fields reserved) and disconnected-component move (raw 0.01-inch x/y).
+Both require a direct single-part native up-axis component/attribute storage
+profile; multipart/group propagation and missing real pins are refused. Local
+canonical folder-path SHA-256 must match the measured project identity, not
+manifest.uuid or an unverified session path alias.
+Source properties are whole-table writes, so the preview explicitly includes
+inherited values materialized on the same component. Disk verification allows
+only those predicted values/target ATTR creation or the planned component/attribute
+translation. Fresh disk target property values, component coordinates and dependent
+attribute translations must actually match the plan: unchanged old disk data
+cannot pass merely because Source cache and both barriers claim success.
+Every unrelated atom, opaque record and unparsed file must match.
+Document writer clocks and explicitly documented drawing update timestamps are
+not engineering edits. Fresh Source/netlist must equal the expected complete
+component snapshot, including non-target components and pins.
+
+Placement, connect_pins and connected movement remain unsupported because their
+complete library allocation/pin-pad/wire-atom planning is not certified. Setup API
+success on a test project is not downstream enablement. General standalone save,
+reload and routing effects remain closed; they cannot bypass the manager.
+
+Both persistence chains matter: Source waitForPersistReady and getPersistState
+must establish local disk quiescence, while sch_Document.waitForAllDocsConsistent
+establishes canvas convergence. A cloud notApplicable result is not local disk
+proof. Protected tab reload happens only after a confirmed known change and
+successful save/barriers. No parse/model cache is used for verification.
+
+## Threat model and residual limits
+
+- Fixed subprocess args, shell=False, bounded resources, redacted diagnostics;
+  stdout is MCP frames only. Workspace paths reject traversal/UNC/device/ADS,
+  symlinks and Windows reparse ancestors. No configuration/permission changes.
+- This is not an OS sandbox against hostile same-user filesystem handle swaps,
+  malicious configured executables or arbitrary shell access outside this API.
+- Native API has no revision-CAS/transaction. Local locks plus snapshots protect
+  ordinary drift, not external writers racing the last check: quiesce GUI/other
+  agents before writing. Undo is not a transaction or rollback guarantee.
+- Fences/plans are process-local. Restarting must not be used as outcome recovery;
+  investigate actual state before intentionally creating a fresh baseline.
+- Only local workspace-contained folder persistence is certified. Cloud, other
+  builds/platforms, full positional schemas and complete PCB reads remain gaps.
+
+Stable errors include READ_ONLY_MODE, CONFIRMATION_REQUIRED, STALE_PREVIEW,
+UNSUPPORTED_CAPABILITY, TARGET_MISMATCH, SOURCE_CHANGED, OUTCOME_UNKNOWN,
+PERSISTENCE_UNVERIFIED, CHECK_ERROR, RESULT_TOO_LARGE and PATH_ESCAPE.

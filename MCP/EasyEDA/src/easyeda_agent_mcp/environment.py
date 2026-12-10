@@ -167,7 +167,7 @@ def detect_environment(settings: Settings) -> dict:
                               "build": passive_build(canonical) or build or "unverified", "exe_sha256": digest.hexdigest(),
                               "identity": "official_name_candidate_not_signature_attestation"})
     return {"status": "detected" if installations else "not_installed", "installations": installations,
-            "platform": platform.system(), "mode": "read_only", "gateway": "unverified_v2",
+            "platform": platform.system(), "mode": settings.mode, "gateway": "unverified_v2",
             "note": "Passive discovery only; filenames are not cryptographic publisher verification"}
 
 

@@ -1,31 +1,25 @@
-"""Bounded internal stdio client. Only a closed, typed, read-only adapter profile.
+"""Bounded internal stdio client for the measured 4.1.128 profile.
 
-No generic execute/run-api tool is allowed, even if the vendor advertises it.
-Unknown upstream schemas fail closed; profile availability is not a build claim.
+Generic upstream calls are private and receive only package-owned templates.
+Domain reads and two policy-guarded updates never forward agent code/tool names.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import uuid
+from datetime import datetime
 from ..models import EdaError, Target
 from ..eprj3.records import check_depth
 from ..operations import guard
 from ..security import bounded_result
 from ..settings import Settings
 from .native_cli import NativeCLI
+from . import native128
 
-PROFILE = {
-    "list_sessions": ("list_sessions", set()),
-    "list_documents": ("list_documents", {"session_id"}),
-    "inspect_project": ("inspect_project", {"target"}),
-    "inspect_document": ("inspect_document", {"target"}),
-    "inspect_pins": ("inspect_pins", {"target", "component_id"}),
-    "search_library": ("search_library", {"target", "query", "limit"}),
-    "inspect_library_device": ("inspect_library_device", {"target", "device_id"}),
-    "query_schematic_nets": ("query_schematic_nets", {"target"}),
-    "check_design": ("check_design", {"target"}),
-}
+# Internal domain operation names, NOT vendor MCP tool names.
+PROFILE = frozenset({"list_sessions", "list_documents", "inspect_project", "inspect_document", "inspect_pins",
+                     "search_library", "inspect_library_device", "query_schematic_nets", "check_design"})
 
 
 def checked_payload(value: dict) -> dict:
@@ -68,6 +62,9 @@ class ChildMCPTransport:
         self.epoch = str(uuid.uuid4())
         self.tools: set[str] = set()
         self.sequence = 0
+        self.vendor_profile = False
+        self.session_paths: dict[str, str | None] = {}
+        self.library_ids: dict[tuple[str, str], str] = {}
         self.lock = asyncio.Lock()
 
     async def connect(self):
@@ -79,28 +76,30 @@ class ChildMCPTransport:
             raise EdaError("UNSUPPORTED_CAPABILITY", "Native child launch requires explicit EASYEDA_MCP_NATIVE_MCP=1; probe never launches it")
         if "--mcp" not in await asyncio.to_thread(self.cli.help):
             raise EdaError("UNSUPPORTED_CAPABILITY", "CLI help does not advertise --mcp")
+        if self.cli.installation.get("build") not in {"4.1.128", native128.VERSION}:
+            raise EdaError("UNSUPPORTED_CAPABILITY", "No measured native adapter for this passive build; child not launched")
         self.process = await asyncio.create_subprocess_exec(
-            self.cli.installation["exe"], "--mcp", stdin=asyncio.subprocess.PIPE,
+            self.cli.installation["exe"], "--mcp", "stdio", stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             limit=self.settings.max_result_bytes + 1)
         self.epoch = str(uuid.uuid4())
         try:
-            await self._request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+            initialized = await self._request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                                "clientInfo": {"name": "easyeda-agent-read-only", "version": "0.1.0"}})
             await self._notify("notifications/initialized", {})
             result = await self._request("tools/list", {})
             if result.get("nextCursor"):
                 raise EdaError("UNSUPPORTED_CAPABILITY", "Paginated upstream tool discovery is not in the verified profile")
-            for item in result.get("tools", []):
-                for operation, (name, parameters) in PROFILE.items():
-                    schema = item.get("inputSchema", {})
-                    annotations = item.get("annotations", {})
-                    if (item.get("name") == name and annotations.get("readOnlyHint") is True
-                            and annotations.get("destructiveHint") is False
-                            and schema.get("type") == "object" and schema.get("additionalProperties") is False
-                            and set(schema.get("properties", {})) == parameters
-                            and set(schema.get("required", [])) == parameters):
-                        self.tools.add(operation)
+            info = initialized.get("serverInfo", {})
+            if info.get("name") == "JLCEDA Pro":
+                if (initialized.get("protocolVersion") != "2025-06-18" or info.get("version") != native128.VERSION
+                        or not native128.audited_descriptors(result.get("tools", []))):
+                    raise EdaError("UNSUPPORTED_CAPABILITY", "Unknown official native build/descriptor profile")
+                self.vendor_profile = True
+                self.tools.update(PROFILE)
+                await self._vendor_command("help", {})
+                return
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Unknown native server identity; no tool forwarding permitted")
         except BaseException:
             await self.close()
             raise
@@ -123,6 +122,9 @@ class ChildMCPTransport:
                     line = await self.process.stdout.readline()
                     if len(line) > self.settings.max_result_bytes:
                         raise EdaError("RESULT_TOO_LARGE", "Native MCP frame exceeds limit")
+                    if line and not line.strip():
+                        # Measured Windows 4.1.128 emits a leading CR/blank line.
+                        continue
                     response = json.loads(line)
                     check_depth(response, self.settings.max_depth)
                     if not isinstance(response, dict) or response.get("jsonrpc") != "2.0":
@@ -149,40 +151,183 @@ class ChildMCPTransport:
 
     async def call(self, operation: str, args: dict) -> dict:
         guard(operation)
-        if operation not in PROFILE:
-            raise EdaError("UNSUPPORTED_CAPABILITY", "No read-only native profile for this operation")
-        async with self.lock:
-            await self.connect()
-            if operation not in self.tools:
-                raise EdaError("UNSUPPORTED_CAPABILITY", "Upstream descriptor does not match the audited read-only adapter profile")
-            name, parameters = PROFILE[operation]
-            if set(args) != parameters:
-                raise EdaError("INVALID_ARGUMENT", "Native arguments do not match the fixed profile")
-            result = checked_payload(await self._request("tools/call", {"name": name, "arguments": args}))
-            bounded_result(result, self.settings.max_result_bytes)
-            return result
+        raise EdaError("UNSUPPORTED_CAPABILITY", "Generic upstream tool calls are not exposed; use the calibrated domain reader")
+
+    async def _vendor_command(self, path: str, inputs: dict):
+        # Internal callers only; not a tool and never a client-controlled path.
+        if path == "help":
+            tool, arguments = "lceda-pro.help", inputs
+        elif path in {"session.list", "invoke"}:
+            tool, arguments = "lceda-pro.call", {"path": path, "input": inputs}
+        else:
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Unregistered native command")
+        value = await self._request("tools/call", {"name": tool, "arguments": arguments})
+        payload = value.get("structuredContent")
+        if payload is None:
+            content = value.get("content", [])
+            if len(content) != 1 or content[0].get("type") != "text":
+                raise EdaError("CHECK_ERROR", "Native MCP content shape is unverified")
+            try:
+                payload = json.loads(content[0]["text"])
+            except (KeyError, ValueError, TypeError) as exc:
+                raise EdaError("CHECK_ERROR", "Malformed native MCP content") from exc
+        if path == "help":
+            return payload
+        if not isinstance(payload, dict) or payload.get("path") != path or payload.get("ok") is not True or "data" not in payload:
+            # CLI uses {ok,value,logs,durationMs}; MCP uses {ok,path,data}.
+            if isinstance(payload, dict) and payload.get("ok") is False:
+                native128.envelope(payload)
+            raise EdaError("CHECK_ERROR", "Unknown native MCP command envelope")
+        return payload["data"]
+
+    async def _source(self, session_id: str, template: str, args: dict):
+        return await self._vendor_command("invoke", {"session": session_id, "code": template, "args": args,
+                                                    "timeout": max(1, int((self.settings.timeout - 1) * 1000))})
 
     async def list_sessions(self) -> dict:
-        return await self.call("list_sessions", {})
+        await self.connect()
+        async with self.lock:
+            items = await self._vendor_command("session.list", {})
+            if not isinstance(items, list) or len(items) > 200:
+                raise EdaError("CHECK_ERROR", "Invalid official session list")
+            self.session_paths = {item["sessionId"]: item.get("path") for item in items if item.get("status") == "alive"}
+            return {"sessions": [{"session_id": key, "local_path": path, "transport": "native"}
+                                  for key, path in self.session_paths.items()]}
 
     async def list_documents(self, session_id: str) -> dict:
-        return await self.call("list_documents", {"session_id": session_id})
+        await self.connect()
+        if session_id not in self.session_paths:
+            raise EdaError("TARGET_MISMATCH", "Session must be freshly enumerated")
+        async with self.lock:
+            data = await self._source(session_id, native128.ENUMERATE, {})
+        project = data["project"]["uuid"]
+        documents = []
+        for schematic in data["schematics"]:
+            for page in schematic["page"]:
+                documents.append({"document_id": page["uuid"], "project_id": project, "kind": "SCH_PAGE",
+                                  "schematic_name": schematic["name"], "page_name": page["name"]})
+        # PCB/panel metadata is enumerated, but their engineering readers are not
+        # certified by the schematic Source profile and remain unsupported.
+        for item in data["project"].get("data", []):
+            pcb = item.get("pcb")
+            if pcb:
+                documents.append({"document_id": pcb["uuid"], "project_id": project, "kind": "PCB"})
+            if item.get("itemType") == "Panel":
+                documents.append({"document_id": item["uuid"], "project_id": project, "kind": "PANEL"})
+        return {"session_id": session_id, "documents": documents, "project_id": project,
+                "connection_epoch": self.epoch, "transport": "native"}
 
     async def read(self, operation: str, target: Target, parameters: dict) -> dict:
         if target.connection_epoch != self.epoch:
             raise EdaError("TARGET_MISMATCH", "Native connection epoch changed; rebind target")
-        result = await self.call(operation, {"target": target.model_dump(), **parameters})
+        await self.connect()
+        if not self.vendor_profile:
+            raise EdaError("UNSUPPORTED_CAPABILITY", "No calibrated native profile")
+        result = await self._vendor_read(operation, target, parameters)
         if result.get("target") != target.model_dump():
             raise EdaError("TARGET_MISMATCH", "Native readback did not echo the exact bound target")
         revision = result.get("revision")
         if not isinstance(revision, str) or not revision or len(revision) > 512 or result.get("complete") is not True:
             raise EdaError("CHECK_ERROR", "Native read lacks revision or complete readback evidence")
+        bounded_result(result, self.settings.max_result_bytes)
         return result
+
+    async def _vendor_read(self, operation: str, target: Target, parameters: dict) -> dict:
+        guard(operation)
+        if target.document_kind != "SCH_PAGE":
+            raise EdaError("UNSUPPORTED_CAPABILITY", "This measured profile certifies schematic reads only")
+        args = {"project_id": target.project_id, "document_id": target.document_id, **parameters}
+        async with self.lock:
+            snapshot = await self._source(target.session_id, native128.SNAPSHOT, args)
+            revision = native128.digest(snapshot)
+            base = {"target": target.model_dump(), "revision": revision, "complete": True, "source": "live_api"}
+            if operation == "inspect_document":
+                return {**base, "entities": snapshot["components"], "snapshot": snapshot,
+                        "coverage": "Page components/pins and official project netlist; not every drawing primitive"}
+            if operation == "inspect_project":
+                return {**base, "project_id": target.project_id, "snapshot": snapshot}
+            if operation == "query_schematic_nets":
+                return {**base, "source": "authoritative_netlist", "api": "eda.sch_Netlist", "authoritative": True,
+                        "endpoints": native128.normalize_netlist(snapshot["netlist"], target, snapshot["components"])}
+            if operation == "inspect_pins":
+                value = await self._source(target.session_id, native128.PINS, args)
+                after = await self._source(target.session_id, native128.SNAPSHOT, args)
+                if native128.digest(after) != revision:
+                    raise EdaError("SOURCE_CHANGED", "Source revision changed during real pin geometry read")
+                return {**base, "pins": native128.envelope(value), "api": "eda.sch_SourcePin.getGeometry"}
+            if operation == "check_design":
+                findings = await self._source(target.session_id, native128.CHECK, args)
+                after = await self._source(target.session_id, native128.SNAPSHOT, args)
+                if native128.digest(after) != revision:
+                    raise EdaError("SOURCE_CHANGED", "Source revision changed during native check")
+                if not isinstance(findings, list):
+                    raise EdaError("CHECK_ERROR", "Detailed native DRC did not return an array")
+                return {**base, "source": "native_check", "status": "findings" if findings else "passed", "findings": findings}
+            if operation == "search_library":
+                devices = await self._source(target.session_id, native128.LIBRARY_SEARCH, args)
+                for item in devices:
+                    self.library_ids[(target.session_id, item["uuid"])] = item["libraryUuid"]
+                return {**base, "devices": devices}
+            if operation == "inspect_library_device":
+                library = self.library_ids.get((target.session_id, parameters["device_id"]))
+                if not library:
+                    raise EdaError("TARGET_MISMATCH", "Search the real library in this session before inspecting its device")
+                value = await self._source(target.session_id, native128.LIBRARY_DEVICE, {**args, "library_id": library})
+                return {**base, **value, "placement_pin_map": "unverified"}
+        raise EdaError("UNSUPPORTED_CAPABILITY", "No calibrated native reader for this operation")
+
+    async def write_capabilities(self, target: Target) -> dict:
+        if not self.vendor_profile or target.connection_epoch != self.epoch or target.document_kind != "SCH_PAGE":
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Controlled writes require the measured native 4.1.128 schematic profile")
+        try:
+            async with self.lock:
+                result = await self._source(target.session_id, native128.PROBE_WRITE,
+                    {"project_id": target.project_id, "document_id": target.document_id})
+            if not isinstance(result, dict):
+                raise EdaError("UNSUPPORTED_CAPABILITY", "Write capability probe has no structured result")
+            state = native128.envelope(result.get("persist", {}))
+        except EdaError as exc:
+            if exc.code in {"TARGET_MISMATCH", "SOURCE_CHANGED"}:
+                raise
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Required native write capability could not be verified") from exc
+        if result.get("methods") != ["function"] * 8 or state.get("isFolder") is not True:
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Required write/save/disk/canvas/reload capabilities are unavailable")
+        if state.get("pendingDocs") != [] or state.get("pendingManifest") is not False:
+            raise EdaError("SOURCE_CHANGED", "Wait for external pending writes before previewing")
+        return {"set_component_properties": True, "move_component": True,
+                "place_component": False, "connect_pins": False}
+
+    async def mutate(self, target: Target, operation: dict, expected: dict, *, expires_at: str) -> dict:
+        guard("apply_change", confirm=True, mode=self.settings.mode)
+        if not self.vendor_profile or target.connection_epoch != self.epoch:
+            raise EdaError("TARGET_MISMATCH", "Native epoch/profile changed")
+        async with self.lock:
+            result = await self._source(target.session_id, native128.UPDATE,
+                {"project_id": target.project_id, "document_id": target.document_id, "expected": expected,
+                 "expires_at_ms": int(datetime.fromisoformat(expires_at).timestamp() * 1000), **operation})
+            value = native128.envelope(result)
+            component = next((c for c in expected["components"] if c["primitiveId"] == operation["component_id"]), {})
+            if (not isinstance(value, dict) or set(value) != {"primitiveId", "designator"}
+                    or value.get("primitiveId") != operation["component_id"] or value.get("designator") != component.get("designator")):
+                raise EdaError("OUTCOME_UNKNOWN", "Source update did not return the exact planned object; do not retry")
+            return value
+
+    async def persist(self, target: Target) -> dict:
+        guard("save_and_verify", confirm=True, mode=self.settings.mode)
+        if not self.vendor_profile or target.connection_epoch != self.epoch:
+            raise EdaError("TARGET_MISMATCH", "Native epoch/profile changed")
+        async with self.lock:
+            return await self._source(target.session_id, native128.PERSIST,
+                {"project_id": target.project_id, "document_id": target.document_id,
+                 "timeout_ms": max(1, int((self.settings.timeout - 2) * 1000 / 3))})
 
     async def close(self):
         if self.process and self.process.returncode is None:
             self.process.kill()
             await self.process.wait()
         self.tools.clear()
+        self.vendor_profile = False
+        self.session_paths.clear()
+        self.library_ids.clear()
         # Do not silently reconnect a dead child or reuse its target epoch.
         self.epoch = str(uuid.uuid4())

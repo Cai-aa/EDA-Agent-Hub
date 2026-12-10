@@ -6,7 +6,7 @@
 | --- | --- |
 | KiCad | 实时绘制原理图、PCB 布局走线、设计审查、BOM 和制造包。[中文](MCP/KiCad/README.zh-CN.md) · [English](MCP/KiCad/README.md) |
 | Keysight ADS | ADS 桌面连接、电路和版图操作、仿真任务与结果检查。[中文](MCP/ADS/README.zh-CN.md) · [English](MCP/ADS/README.md) |
-| EasyEDA Pro / 嘉立创 EDA 专业版 | 只读诊断、权威网表审查接口与离线 `.eprj3` 解析/语义 Diff；原生能力按探针放行。[中文](MCP/EasyEDA/README.zh-CN.md) · [English](MCP/EasyEDA/README.md) |
+| EasyEDA Pro / 嘉立创 EDA 专业版 | 默认只读、权威网表/Delta 审查与真实 `.eprj3` 解析/Diff；4.1.128 受控属性修改/未连网器件移动，preview/confirm/持久化闭环。[中文](MCP/EasyEDA/README.zh-CN.md) · [English](MCP/EasyEDA/README.md) |
 
 ## 获取项目 / Clone
 

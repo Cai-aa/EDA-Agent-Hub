@@ -1,28 +1,34 @@
-# 嘉立创 EDA 专业版 / EasyEDA Pro MCP：只读 MVP
+# 嘉立创 EDA 专业版 / EasyEDA Pro MCP
 
-与 KiCad、ADS 平级的独立 Python stdio MCP 包。**不引入 Node 强依赖，不执行第三方
-`easyeda` CLI，不自动安装扩展、修改客户端配置或注册 MCP。**
+独立 Python stdio MCP 包，与 KiCad、ADS 平级。**默认只读；V1 受控写入须明确启用。**
+不引入 Node 强依赖，不使用第三方 `easyeda` CLI，不以 GUI、任意 JS 或 shell 兜底，
+不自动安装扩展、注册 MCP 或修改用户配置。
 
-[English](README.md) · [架构](ARCHITECTURE.md) · [真机兼容证据](docs/compatibility.md)
-· [工具清单](docs/tool-inventory.md) · [离线格式覆盖](docs/offline-format.md)
+[English](README.md) · [架构](ARCHITECTURE.md) · [兼容矩阵](docs/compatibility.md) ·
+[工具](docs/tool-inventory.md) · [实测证据](docs/validation.md)
 
-## 已实现与证据边界
+## 已上线与未覆盖边界
 
-- 16 个固定工具、2 个资源：环境发现、目标绑定、限量官方文档检索、强类型原生只读适配器、
-  离线工程检查与语义 Diff、权威网表审查引擎。
-- `.eprj3` **文件夹**中的 `.esch2/.epcb2/.epan2` 按行流式解析、按 DOCHEAD 分段，
-  未知/位置参数记录保留为 opaque，SHA-256 清单读前/读后核验。
-- 语义解释仅有**自有最小对象载荷夹具**验证；不是完整官方格式支持。未知 DOCHEAD
-  版本、位置参数布局、raw 单位保持不完整，不猜字段、不猜连通、不回写。
-- 本机实测发现 **JLCEDA Pro 3.2.186**，低于原生 CLI 基线；原生只读/官方网表/检查均
-  **unverified**。原生子 MCP 的固定 profile 是内部适配契约，不伪称未经验证的官方签名。
-  不匹配即拒绝，后续仍需 V4 真机冻结/验证映射。
-- 唯一权威连通性来源为 **`eda.sch_Netlist`**。离线 net 标签、导线和几何不能冒充
-  真连接、NC 或原生 ERC/DRC 通过。
+- 19 个工具、2 个资源；精确绑定工程、会话、文档及 connection epoch。
+- Windows **JLCEDA 4.1.128.eafc08c8** 真机校准：官方 CLI/MCP、原理图 Source 对象与
+  引脚几何、`eda.sch_Netlist` 权威网表、原生 DRC、库检索/回读及双工程隔离。
+  其他原生 profile 安全拒绝；旧 3.x 不启动，版本号不等于写入能力授权。
+- 真实文件夹工程的 `.eprj3` 是目录内的 **JSON 清单文件**；支持 `.esch2/.epcb2/.epan2/.ecfg`
+  厂商头/对象载荷记录、DOCHEAD 分段、删除原子、键式 PAD_NET 身份及原理图单位。
+  自有数组夹具兼容保留；未认证的位置数组/其他类型继续 opaque，**不宣称完整格式覆盖**。
+- 已上线 **set_component_properties** 与 **有真实引脚的未连网单部件 move_component**：
+  preview → apply(confirm=true) → save → 落盘/画布双 Barrier → 受控关页重开 → fresh
+  回读与全工程原子核验；可丢弃双工程上实测通过，并在关闭整个会话重开后复核。
+- **place_component、connect_pins、已连网器件移动、PCB 写入、Gateway、布线与制造**
+  仍为 `UNSUPPORTED_CAPABILITY`。原生确有放置/导线 API，但本适配器尚未完成其真实
+  引脚—焊盘映射及全量增量原子计划认证，不能把 API 存在伪称为闭环上线。
 
-## 安装与手工配置
+权威连通性唯一来源是 `eda.sch_Netlist`；离线标签与几何不证明连通、NC 或 ERC/DRC 通过。
+Delta 审查区分历史、新增、已解决问题；截断、不可用或范围不匹配时保持 incomplete/unavailable。
 
-Python >=3.11，在 `MCP/EasyEDA` 中运行：
+## 安装
+
+Python >=3.11，在 `MCP/EasyEDA` 中：
 
 ```powershell
 uv venv --python 3.11
@@ -32,70 +38,67 @@ $env:EASYEDA_MCP_MODE = "read_only"
 .venv/Scripts/easyeda-agent-mcp
 ```
 
-也可使用 `python -m venv .venv` + pip。macOS/Linux 使用 `.venv/bin/python` 和
-`.venv/bin/easyeda-agent-mcp`。锁定安装可用 `uv sync --extra dev --frozen`。
-不依赖 KiCad/ADS 包；不要在其虚拟环境里混装。
+也可使用 venv + pip；锁定安装为 `uv sync --extra dev --frozen`。Unix 使用 `.venv/bin/`，
+但其原生宿主尚未真机认证。不要混用 KiCad/ADS 虚拟环境。
+手工合并 [客户端示例](examples/codex_config.example.toml)；`.env.example` 不会自动加载。
+工作区必须存在且明确配置，不默认开放主目录。
 
-手工合并 [Codex 配置示例](examples/codex_config.example.toml)；`.env.example` 仅作说明，
-不会自动加载或修改。工作区必须显式配置且已经存在，不默认开放用户主目录。
+## 只读使用
 
-## 离线只读流程
+1. detect_environment/get_capabilities；发现阶段不启动工程。
+2. offline 枚举保存工程，参数可为 `.eprj3` 文件夹、唯一清单所在目录或清单路径。
+3. native 需明确 `EASYEDA_MCP_NATIVE_MCP=1` 并指定 `transport="native"`，只枚举已有会话。
+   CLI 返回会话不代表工程已就绪；不能把冷启动未就绪误当空工程。
+4. list_documents 后精确 bind。绑定不切页；原生读取发现当前页/工程不匹配时拒绝，绝不替你切页。
+5. inspect/query/review 使用 binding；审查端点明确 page/component/pin/unit/net。
+   原生空网名 `""` 表示未分配网络，不推断为 NC。review 的可选 `baseline` 用于 Delta。
+6. 离线 Diff 始终 authoritative=false；原生读取覆盖当前页元件/引脚与官方网表，
+   不冒充全绘图图元 schema 或完整 PCB 检查。
 
-1. `easyeda_detect_environment` / `easyeda_get_capabilities` 区分注册工具与真实可用能力。
-2. `easyeda_list_sessions(project="工程.eprj3", transport="offline")` 枚举工作区内工程；
-   `easyeda_list_documents(session_id=...)` 获取页身份。
-3. `easyeda_bind_target(session_id=..., document_id=...)` 返回 `binding_id`。只改变服务端
-   路由，不切换编辑器页面；多个工程/页面不允许猜测目标。
-4. 用 binding 调用 inspect；用 `easyeda_compare_designs(before=..., after=...)` 比较
-   属性、几何、静态网络声明、实体增删及 opaque 变化。记录重排不产生语义噪声。
-5. 审查端点必须包含 page/component/pin/unit/net。缺少原生网表或检查时返回
-   `unavailable/incomplete`，不是 `passed`。空结果不等于无引脚、不连通或 NC。
+## V1 当前工程受控写入
 
-保存版、live 与 offline 数据不混用；绑定固定通路和连接 epoch，失败不静默跨轨。
+```powershell
+$env:EASYEDA_MCP_MODE = "controlled_write"
+$env:EASYEDA_MCP_NATIVE_MCP = "1"
+```
 
-## 原生探针
+支持 `confirm=true` **直接改当前工程**，不要求外部审批系统，也不强制只能改副本；但必须：
+
+1. `easyeda_preview_change(binding_id, operation)` 生成 preview_id、target_digest、
+   base_revision、完整操作 Hash、epoch、预期差异及五分钟有效期，不修改工程。
+   属性示例：`{"action":"set_component_properties","component_id":"真实图元ID","properties":{"Value":"12k"}}`。
+   move 的 x/y 为原理图原生 **0.01 inch** 单位。
+2. `easyeda_apply_change` 提交同一 binding、preview_id、target_digest、base_revision 及
+   **严格布尔值 confirm=true**。写前重查 live 与全工程文件修订，验证目标/页/epoch/有效期/
+   单次消费/操作 Hash，同工程文档的别名绑定共享串行锁。
+3. `easyeda_save_and_verify` 再提交相同字段与确认：显式 save → 官方落盘 Barrier →
+   官方画布 Barrier → 受控关页重开 → 无缓存 Source/官方网表与全工程原子复核。
+   所有 opaque 内容也纳入计划外变更检查；持久化成功不等于 DRC 通过。
+4. 写超时/断线进入 **OUTCOME_UNKNOWN**，绝不自动重试，整个服务的后续写入（含其他
+   文档排队请求与 save）均阻断；Barrier/回读不一致为 **PERSISTENCE_UNVERIFIED**。
+   同工程其他写入不能与尚未验证的全工程基线重叠。阻断状态目前仅驻留进程内；不得以重启
+   绕过未知结果，应先调查实际工程，再明确建立新基线。
+
+Source 属性是整表覆盖：禁止改库绑定/器件身份保留字段；preview 披露会在目标上实体化的
+继承属性。V1 只认证工作区内本地文件夹工程，不认证云端落盘。原生没有修订 CAS/事务，
+因此写入期间必须停止同用户 GUI/其他进程并发编辑；undo 不是事务保证。
+
+## 验证
 
 ```powershell
 .venv/Scripts/python probe_environment.py
-```
-
-优先显式绝对路径 `EASYEDA_MCP_CLI`，再查注册表 InstallLocation、PATH/标准目录、macOS
-.app 或 Linux PATH。只识别官方 `lceda-pro` / `easyeda-pro` 名称，拒绝通用第三方
-`easyeda` 和 Windows cmd/bat 包装脚本。发现阶段不执行客户端。
-
-为避免旧 Electron 的 `--help` 打开 GUI，**只有被动版本元数据证明 V4.1.70+ 才执行
-help/search/doc**；未知/旧版本直接拒绝。三级自省为 help → search → 按需 doc api/format，
-参数必须由真实帮助确认，返回有界并分页；完整文档不灌入上下文。
-
-探针不启动 `--mcp`、GUI、Gateway 或工程。原生子进程连接需要另行显式设置
-`EASYEDA_MCP_NATIVE_MCP=1`（默认关闭）并选择 native；未知工具/schema、原始 JS/eval
-入口全部关闭。开发初期在本机旧版上的一次 `--help` 超时及修复过程如实记录在
-[兼容性文档](docs/compatibility.md)，不能说成严格无启动的成功真机探针。
-
-## 已拍板的四项边界
-
-1. 首版为原生只读诊断/权威网表审查 + 离线解析/Diff；**所有设计写入、save、reload、
-   求解动作在 MVP 均策略拒绝或不注册，`confirm=true` 也不能越权**。
-2. 未来原生受控写入基线为完整能力探针验证的 **V4.1.118+**；V4.1.70+ 先按能力只读，
-   Gateway 环境逐项验证后解锁，不靠版本号承诺全功能。
-3. Python 主包 + 可选固定版本 Node Bridge 保留到 **V2**，同时再推进外部布线/完整制造包。
-4. **V1 由 MCP 传 `confirm=true` 直接改当前工程**，无需独立外部审批系统，也不限可丢弃
-   副本；但必须保留 `preview_id`、目标文档绑定、基线修订校验与
-   **save → Barrier → reload → fresh readback** 防错闭环。当前只是契约，尚未开放写入。
-
-路径防越界（含 symlink/reparse/UNC/ADS）、固定 argv、无 shell、超时/大小限制、日志脱敏
-用于约束 Agent 接口，不宣称可防御已控制同一用户主机的攻击者或原子目录替换攻击。
-
-## 无 EDA 测试
-
-```powershell
 .venv/Scripts/python -m pytest -q
 .venv/Scripts/python stdio_smoke.py
-.venv/Scripts/python probe_environment.py
+# 真机测试双重显式启用；只操作自动创建并清理的临时副本：
+$env:EASYEDA_MCP_LIVE_TEST = "1"
+$env:EASYEDA_MCP_MODE = "controlled_write"
+.venv/Scripts/python -m pytest tests/test_live_workflow.py -q -s
 ```
 
-冒烟使用真实 stdio MCP 客户端：initialize、tools/resources、两个 resource 读取、夹具离线
-工具调用、未知参数拒绝和输入哈希不变。Fake 原生协议测试不算现场验证。
+探针仅限 help/search/定向 doc，不启动 MCP 或工程；原生 MCP 使用真实 `--mcp stdio`。
+上游只提供通用 help/discover/call，本包仅在内部以固定模板适配，绝不将通用入口或任意 JS
+暴露给 Agent。路径门禁拒绝 traversal/UNC/ADS/link/reparse，哈希检查普通源漂移；
+这不是抵御已控制同一账户攻击者的 OS 沙箱。
 
-[原创渐进式 Skill](skills/easyeda-project-workflow/SKILL.md) 按任务读取 connect/review/
-schematic/pcb/offline 等参考，不复制机器上已有的第三方 Skill。
+[原创渐进式 Skill](skills/easyeda-project-workflow/SKILL.md)。只做本地提交，不 push、不建 PR、
+不操作远端，不改 KiCad/ADS。

@@ -12,6 +12,7 @@ class Settings:
     cli: str | None = None
     transport: str = "auto"
     native_mcp: bool = False
+    mode: str = "read_only"
     timeout: float = 15.0
     max_result_bytes: int = 512_000
     max_line_bytes: int = 256_000
@@ -25,14 +26,14 @@ class Settings:
     @classmethod
     def from_environment(cls) -> Settings:
         mode = os.getenv("EASYEDA_MCP_MODE", "read_only")
-        if mode != "read_only":
-            raise EdaError("READ_ONLY_MODE", "MVP only permits read_only, including when confirm=true")
+        if mode not in {"read_only", "controlled_write"}:
+            raise EdaError("READ_ONLY_MODE", "Only read_only and explicitly configured controlled_write are supported")
         transport = os.getenv("EASYEDA_MCP_TRANSPORT", "auto")
         if transport not in {"auto", "native", "offline", "gateway"}:
             raise EdaError("INVALID_ARGUMENT", "Unknown transport")
         root = os.getenv("EASYEDA_MCP_WORKSPACE")
         cache = os.getenv("EASYEDA_MCP_CACHE")
-        return cls(workspace=Path(root).absolute() if root else None,
+        return cls(workspace=Path(root).absolute() if root else None, mode=mode,
                    cli=os.getenv("EASYEDA_MCP_CLI"), transport=transport,
                    native_mcp=os.getenv("EASYEDA_MCP_NATIVE_MCP") == "1",
                    cache_root=Path(cache).absolute() if cache else None)

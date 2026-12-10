@@ -1,14 +1,17 @@
 # Offline project inspection and semantic comparison
 
-Accept only workspace-local .eprj3 directories. No archive extraction, encrypted
+Accept only workspace-local native folder projects: a .eprj3 JSON manifest inside
+its directory, or historical .eprj3 fixture directories. No archive extraction, encrypted
 container decoding, Standard JSON conversion or source writeback. Enumerate the
 project/session and bind the exact DOCHEAD document before inspection.
 
 Use inspect_project for manifest/revision/coverage. Inspect_document and
 inspect_pins paginate. Unknown records retain raw payload and provenance; native
-positional fields are opaque until a verified schema exists. The self-owned
-fixture-1 object schema is not a vendor-format certification. Unknown DOCHEAD
-versions and raw/missing coordinate scales reduce completeness.
+positional fields are opaque until certified. Real 4.1.128 header||object records,
+DOCHEAD uuid/docType, tombstones, schematic LINE geometry and keyed PCB PAD_NET
+are measured; this is not full vendor-format coverage. The older fixture-1 arrays
+are a separate self-owned test dialect. Unknown writer builds, inherited library
+values and uncertified coordinate scales reduce completeness.
 
 Compare two directories with easyeda_compare_designs. Match by scoped stable ID,
 then unambiguous reference or component/pin/unit identity. Inspect ambiguous

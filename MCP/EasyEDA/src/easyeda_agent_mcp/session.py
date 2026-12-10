@@ -103,7 +103,7 @@ class Sessions:
                         document_kind=document.get("kind", "unknown"), session_id=session_id,
                         connection_epoch=self.epoch if offline else self.native.epoch,
                         transport="offline" if offline else "native",
-                        local_path=actual_project if offline else None)
+                        local_path=actual_project if offline else self.native.session_paths.get(session_id))
         if len(self.bindings) >= 500:
             raise EdaError("RESULT_TOO_LARGE", "Binding count limit exceeded; restart the server")
         binding_id = str(uuid.uuid4())

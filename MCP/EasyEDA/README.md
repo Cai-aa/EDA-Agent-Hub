@@ -1,26 +1,38 @@
-# EasyEDA Pro / JLCEDA Pro MCP — read-only MVP
+# EasyEDA Pro / JLCEDA Pro MCP
 
-Independent Python stdio MCP package, parallel to KiCad and ADS. **No Node runtime,
-third-party `easyeda` CLI, extension installation or automatic client registration.**
+Independent Python stdio MCP package. **Read-only by default; V1 controlled writes
+are explicit opt-in.** No Node dependency, third-party `easyeda` CLI, GUI fallback,
+automatic extension installation or client configuration changes.
 
 [中文](README.zh-CN.md) · [Architecture](ARCHITECTURE.md) ·
-[Compatibility / real local probe](docs/compatibility.md) · [Tools](docs/tool-inventory.md)
+[Measured compatibility](docs/compatibility.md) · [Tools](docs/tool-inventory.md) ·
+[Validation evidence](docs/validation.md)
 
-## Evidence, not promises
+## Verified scope
 
-- 16 fixed tools and two resources: diagnostics, target binding, bounded official
-  documentation access, typed native read adapter, offline inspection/diff/review.
-- Workspace-local `.eprj3` **directories**: streaming `.esch2`, `.epcb2`, `.epan2`
-  JSON line records, `DOCHEAD` segmentation, opaque preservation, SHA-256 revisions.
-- Semantic object-payload subset is tested with **self-owned fixtures**, not
-  advertised as full vendor-format support. Positional/unknown records remain
-  opaque and reduce coverage. [Exact parser coverage](docs/offline-format.md).
-- Local desktop is **JLCEDA 3.2.186**, below the native CLI baseline. Native live
-  reads, official netlist and checks remain **unverified**, not passed. Unknown
-  upstream MCP schemas fail closed; adapter names are not claimed to be official
-  vendor wire names. A real V4 profile still needs certification.
-- Only official **`eda.sch_Netlist`** is authoritative connectivity. Offline
-  labels/lines never prove a pin is connected or that ERC/DRC passed.
+- 19 typed tools, two resources, strict session/document/epoch binding.
+- Windows **JLCEDA 4.1.128.eafc08c8**: real official CLI and child MCP mapping,
+  schematic Source reads, true pin geometry, official `eda.sch_Netlist`, native DRC,
+  library search/read and two-project isolation. Unknown native builds/profiles
+  fail closed. V3 never launches; version alone never enables a write.
+- Local folder projects: real `.eprj3` JSON **manifest file inside a directory**,
+  streamed `.esch2/.epcb2/.epan2/.ecfg` header/object records, DOCHEAD scopes,
+  deletion atoms, keyed PAD_NET identities, schematic units and semantic diff.
+  Historical fixture arrays remain supported; uncertified positional layouts and
+  other vendor records remain **opaque**, not guessed. Coverage is incomplete.
+- **`set_component_properties`** and **`move_component` for disconnected single-part
+  schematic components with real pins**: preview → confirmed apply → save → disk/canvas barriers → protected
+  document reload → fresh target and whole-project atom verification. Both tested
+  again after full editor-session close/reopen on disposable projects.
+- Placement, `connect_pins`, connected-component movement, PCB writes, Gateway,
+  routing and manufacturing automation remain **UNSUPPORTED_CAPABILITY**. The
+  native placement/wire APIs exist; their full mapping/change-plan certification
+  is not complete in this adapter. See measured limitations, not blanket claims.
+
+Only official `eda.sch_Netlist` establishes actual pin connectivity. Offline
+labels/geometry are never proof of connectivity, NC, ERC/DRC or manufacturability.
+Baseline Delta review distinguishes historical, introduced and resolved findings;
+unavailable or truncated checks cannot produce a passing Delta.
 
 ## Install (Python >=3.11)
 
@@ -29,90 +41,92 @@ From `MCP/EasyEDA`:
 ```powershell
 uv venv --python 3.11
 uv pip install --python .venv/Scripts/python.exe -e ".[dev]"
-# Or: python -m venv .venv; .venv/Scripts/python -m pip install -e ".[dev]"
-$env:EASYEDA_MCP_WORKSPACE = "C:/path/to/explicitly/allowed/workspace"
+$env:EASYEDA_MCP_WORKSPACE = "C:/explicitly/allowed/workspace"
 $env:EASYEDA_MCP_MODE = "read_only"
 .venv/Scripts/easyeda-agent-mcp
 ```
 
-On macOS/Linux use `.venv/bin/python` and `.venv/bin/easyeda-agent-mcp`; export the
-same environment variables. `uv.lock` records the tested dependency resolution;
-`uv sync --extra dev --frozen` is the locked installation option. No KiCad/ADS
-package is imported or required.
+Alternatively use `python -m venv` and pip. The locked install is
+`uv sync --extra dev --frozen`. On Unix use `.venv/bin/python` and the equivalent
+console entrypoint; **native Unix hosts are not live-certified**. Do not install
+into the KiCad/ADS environments. Manually merge the
+[client example](examples/codex_config.example.toml); `.env.example` is not loaded
+or edited automatically. The workspace must exist; there is no home-folder default.
 
-Merge [examples/codex_config.example.toml](examples/codex_config.example.toml)
-manually into your MCP client config. `.env.example` is documentation, not
-silently loaded. The workspace must already exist; no home-directory default.
+## Read workflow
 
-## First offline session
+1. Detect environment/capabilities. Discovery is passive and never opens a project.
+2. Offline: `easyeda_list_sessions(project="board.eprj3", transport="offline")`.
+   A manifest path or a directory containing one manifest is also accepted.
+3. Native: explicitly set `EASYEDA_MCP_NATIVE_MCP=1`, choose `transport="native"`,
+   enumerate sessions/documents already open in the desktop. Native startup can
+   precede project readiness; an unavailable project is not an empty design.
+4. Bind exact session/document IDs. Bind never activates an editor page. Native
+   reads refuse a page/project mismatch instead of silently switching the editor.
+5. Inspect with `binding_id`; review with explicit page/component/pin/unit/net
+   expectations. An empty net string represents the vendor's unassigned net, not
+   a guessed No-Connect. Optional `baseline` enables scoped Delta review.
+6. Saved-file comparisons are always `authoritative=false`. Native schematic
+   reads are scoped to page components/pins and the official project netlist,
+   not a complete drawing-primitive schema or certified PCB inspection.
 
-1. Set the workspace to a folder containing saved `.eprj3` directories (or to one
-   such directory). Archives and EasyEDA Standard JSON are not supported.
-2. Call `easyeda_detect_environment` and `easyeda_get_capabilities`.
-3. `easyeda_list_sessions(project="board.eprj3", transport="offline")`, then
-   `easyeda_list_documents(session_id=...)`.
-4. `easyeda_bind_target(session_id=..., document_id=...)` returns `binding_id`.
-   Bind is server routing only: it does not select/activate a page in the editor.
-5. Use inspect tools with that binding. Use `easyeda_compare_designs(before=...,
-   after=...)` for static changes. Results include source, revision and coverage.
-6. `easyeda_review_design` requires page/component/pin/unit/net expectations.
-   Without native `sch_Netlist`, review and native checks return **unavailable**,
-   never an inferred pass. Empty or incomplete input is not evidence of NC.
+## Controlled writes
 
-Two documents/sessions are never guessed. Explicit bindings remain on their
-transport/connection epoch; no silent native/Gateway/offline fallback.
+Only opt in when edits are intended:
 
-## Native diagnostics
+```powershell
+$env:EASYEDA_MCP_MODE = "controlled_write"
+$env:EASYEDA_MCP_NATIVE_MCP = "1"
+```
+
+`confirm=true` may modify the **current project directly**; neither an external
+approval service nor a disposable-copy-only policy is required. It never bypasses
+these checks:
+
+1. `easyeda_preview_change(binding_id, operation)` returns `preview_id`,
+   `target_digest`, `base_revision`, `operations_hash`, bound epoch and expiry.
+   Preview performs no source write. Example operation:
+   `{"action":"set_component_properties","component_id":"<real primitive ID>","properties":{"Value":"12k"}}`.
+   Move uses explicit `x/y` in native **0.01-inch** schematic units.
+2. `easyeda_apply_change` requires the same binding, preview/digest/revision and
+   **strict boolean** `confirm=true`. It rechecks live and complete saved-file
+   revisions, serializes writers by project/document and rejects expired,
+   consumed, tampered, changed-page or changed-epoch previews before writing.
+3. `easyeda_save_and_verify` takes the same request fields and confirmation. Apply
+   success is **not saved success**. Both official barriers, reload, uncached
+   Source/netlist and every saved atom (including opaque atoms) must match the
+   plan. Checks still report separately; persistence never implies DRC passed.
+4. Timeout/disconnect yields **OUTCOME_UNKNOWN**, never automatic retry, and a
+   server-wide write fence (including queued other documents and save). Failed
+   persistence remains **PERSISTENCE_UNVERIFIED**; other edits in that project
+   cannot overlap an unsettled full-project baseline.
+   These fences are process-local: do not restart a server merely to bypass one;
+   inspect the actual project and establish a fresh intentional baseline first.
+
+Properties are whole-table Source writes: reserved library/identity fields cannot
+be edited; preview discloses inherited values that will be materialized on the
+target. Unrelated atoms/objects must not change. V1 requires a workspace-contained
+local folder project; cloud persistence is not certified. Same-user GUI/external
+writers must be quiescent: the vendor supplies no revision-CAS transaction.
+
+## Diagnostics and tests
 
 ```powershell
 .venv/Scripts/python probe_environment.py
-```
-
-Discovery checks explicit absolute `EASYEDA_MCP_CLI`, then uninstall metadata,
-PATH and platform install locations. Only official executable basenames
-`lceda-pro` / `easyeda-pro` are considered. Passive build metadata must establish
-**V4.1.70+ before `--help` is executed**: legacy Electron launchers may not have a
-non-GUI CLI. Unknown versions fail closed. Search/doc commands are gated by actual
-help syntax, bounded and paged. Detection never executes an EDA application.
-
-The probe does not launch native MCP or Gateway. `EASYEDA_MCP_NATIVE_MCP=1` is a
-separate explicit opt-in to spawn the advertised official `--mcp` child; it is
-**off by default**. Set `transport="native"` explicitly when enumerating sessions.
-Only the fixed read-only descriptor profile is accepted. Raw execute-JS/run-api
-upstream tools are not proxied; mismatching versions return
-`UNSUPPORTED_CAPABILITY`. See the compatibility document for the local legacy
-`--help` timeout encountered during development and the corrective passive gate.
-
-## Safety and roadmap decisions
-
-- MVP always `read_only`: design writes, previews for editing, save, reload and
-  solve are policy-denied/not registered, **including `confirm=true`**.
-- V1: **MCP `confirm=true` may directly edit the current project**, not only a
-  disposable copy, without an independent approval service. It still requires
-  `preview_id`, exact target binding, baseline revision checks and
-  **save → Barrier → reload → fresh readback**. This is a future contract, not an
-  enabled feature. Future native write baseline: fully probed **V4.1.118+**.
-- V4.1.70+ remains capability-gated read-only; Gateway unlocks per verified
-  capability. Python core + optional **pinned Node Bridge** is reserved for V2,
-  alongside external routing and full manufacturing packages. No Node dependency
-  is introduced now.
-- Fixed subprocess arguments, `shell=False`/exec without shell, deadlines and
-  output limits. Paths reject traversal, links/reparse points, UNC and alternate
-  streams. Hash manifests detect source drift. This is not a sandbox against an
-  attacker already controlling the same user's filesystem/processes.
-
-## Verify without an EDA installation
-
-```powershell
 .venv/Scripts/python -m pytest -q
 .venv/Scripts/python stdio_smoke.py
-.venv/Scripts/python probe_environment.py
+# Explicit live write integration, only temporary fixture copies:
+$env:EASYEDA_MCP_LIVE_TEST = "1"
+$env:EASYEDA_MCP_MODE = "controlled_write"
+.venv/Scripts/python -m pytest tests/test_live_workflow.py -q -s
 ```
 
-The smoke uses a real MCP client for initialize/tool/resource discovery, both
-resource reads, fixture inspection, unavailable review/checks, strict schema
-rejection and unchanged input hashes. Tests use temporary fixture copies and a
-self-owned fake native server; they do not constitute live EDA certification.
+The passive probe only runs bounded help/search/targeted docs, never MCP or a
+project. `--mcp stdio` is a separate opt-in connection. Only package-owned fixed
+Source templates execute internally: **no upstream tool name, JS/eval, shell or
+argv is accepted from the agent**. Path checks reject traversal, UNC, alternate
+streams and links/reparse points. This is an API boundary, not an OS sandbox
+against an attacker controlling the same account.
 
-[Original progressive workflow Skill](skills/easyeda-project-workflow/SKILL.md)
-can be installed/read manually. No user Skill is automatically copied or bundled.
+[Original progressive workflow Skill](skills/easyeda-project-workflow/SKILL.md).
+No push, PR, remote operation or KiCad/ADS dependency change is part of this work.
