@@ -10,7 +10,8 @@ EXPECTED_TOOLS = {
     "easyeda_inspect_document", "easyeda_inspect_pins", "easyeda_inspect_pcb_pad_neighborhood",
     "easyeda_search_library", "easyeda_inspect_library_device",
     "easyeda_query_schematic_nets", "easyeda_check_design", "easyeda_compare_designs", "easyeda_review_design",
-    "easyeda_preview_change", "easyeda_apply_change", "easyeda_save_and_verify"}
+    "easyeda_preview_change", "easyeda_apply_change", "easyeda_save_and_verify",
+    "easyeda_build_fabrication_package"}
 
 
 def test_discoverability_and_closed_write_surface():
@@ -28,6 +29,11 @@ def test_discoverability_and_closed_write_surface():
         import pytest
         with pytest.raises(ToolError, match="INVALID_ARGUMENT"):
             await server.mcp.call_tool("easyeda_inspect_project", {"binding_id": "x", "js": "bad"})
+        with pytest.raises(ToolError, match="INVALID_ARGUMENT"):
+            await server.mcp.call_tool("easyeda_build_fabrication_package", {"binding_id": "x", "extra_field": 1})
+        fab = next(tool for tool in tools if tool.name == "easyeda_build_fabrication_package")
+        assert "include_step" in fab.input_schema["properties"]
+        assert "allow_diagnostic_on_check_failure" in fab.input_schema["properties"]
     asyncio.run(scenario())
 
 

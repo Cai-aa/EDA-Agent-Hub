@@ -10,6 +10,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field, ValidationError, StrictBool
 from .diff import compare_designs
 from .environment import detect_environment
+from .fabrication import build_fabrication_package
 from .library import inspect_device, search_library
 from .models import Capabilities, EdaError, PinExpectation
 from .operations import OPERATIONS, guard
@@ -42,7 +43,15 @@ immutable preview and strict boolean confirm=true:
   and headless sync_schematic_to_pcb (eda.pcb_Document.importChanges force=true).
 Apply is NOT persistence: call save_and_verify for disk/readiness barriers,
 protected tab reload and fresh whole-atom + netlist/parity readback. Timeouts
-are OUTCOME_UNKNOWN: never retry. Copper routing and Gateway/Node remain unsupported.
+are OUTCOME_UNKNOWN: never retry.
+Fabrication export (easyeda_build_fabrication_package) has effect=artifact_write
+(allowed in read_only; zero source mutation verified by full-project SHA-256
+before/after), writes only inside EASYEDA_MCP_ARTIFACT_ROOT or a safe workspace
+artifact subdir (never the source project), gates verified output on clean native
+PCB DRC + schematic-PCB parity + saved disk sync, independently validates RS-274X
+Gerber, Excellon drill, BOM, and Pick-and-Place (CPL), and atomically publishes a
+SHA-256 manifest. Never orders or uploads files externally. Copper routing and
+Gateway/Node remain unsupported.
 Load only the workflow reference relevant to the current task.
 """
 TOOL_PARAMETERS: dict[str, set[str]] = {}
@@ -120,7 +129,18 @@ def easyeda_get_capabilities() -> dict:
                   "JLCEDA 4.1.128.eafc08c8 live-certified subset; other native profiles fail closed"])
     return {**capabilities.model_dump(), "environment": environment,
             "registered_operations": [key for key, value in OPERATIONS.items() if value.effect.value in {"read", "server_binding"}],
+            "artifact_operations": [key for key, value in OPERATIONS.items() if value.effect.value == "artifact_write"],
             "native_descriptor_operations": sorted(sessions.native.tools),
+            "fabrication": {
+                "tool": "easyeda_build_fabrication_package",
+                "effect": "artifact_write",
+                "allowed_in_read_only": True,
+                "source_mutation": False,
+                "artifact_root_configured": settings.artifact_root is not None,
+                "verified_exports": ["gerber_rs274x", "excellon_drill", "bom_tsv", "cpl_tsv", "optional_step_3d"],
+                "unsupported_exports": ["private_deployment_getManufactureData", "automated_ordering_or_upload"],
+                "requires_clean_drc_and_parity_for_verified": True,
+            },
             "controlled_write": {"mode_enabled": settings.mode == "controlled_write",
                 "set_component_properties": "target_probe_required", "move_component": "disconnected_only_target_probe_required",
                 "place_component": "single_part_library_verified_target_probe_required",
@@ -325,11 +345,34 @@ async def easyeda_save_and_verify(binding_id: str, preview_id: str, target_diges
                               base_revision=base_revision, confirm=True))
 
 
+@tool
+async def easyeda_build_fabrication_package(
+    binding_id: str,
+    output_dir: str | None = None,
+    package_name: str | None = None,
+    include_step: StrictBool = False,
+    allow_diagnostic_on_check_failure: StrictBool = False,
+    schematic_netlist: dict | None = None,
+) -> dict:
+    """Export PCB Gerber/drill/BOM/CPL (+ optional STEP) to artifact root, independently validate, and atomically publish a SHA-256 manifest."""
+    return await build_fabrication_package(
+        sessions,
+        changes,
+        binding_id,
+        output_dir=output_dir,
+        package_name=package_name,
+        include_step=bool(include_step),
+        allow_diagnostic_on_check_failure=bool(allow_diagnostic_on_check_failure),
+        schematic_netlist=schematic_netlist,
+    )
+
+
 @mcp.resource("easyeda://capabilities")
 def capabilities_resource() -> str:
     """Current read-only capability and evidence limitations."""
     # This resource never launches an executable.
     return json.dumps({"mode": settings.mode, "offline": "available", "native": "measured_4.1.128_subset",
+                       "fabrication": "artifact_write_gerber_drill_bom_cpl_manifest",
                        "gateway": "unverified_v2", "writes": "controlled_target_probe_required" if settings.mode == "controlled_write" else "blocked_by_mode",
                        "native_netlist_api": "eda.sch_Netlist", "agent_tool": "easyeda_get_capabilities"})
 

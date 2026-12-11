@@ -1,6 +1,6 @@
 # Tool inventory — 0.1.0 / V1 controlled subset
 
-20 tools and two resources. Default mode is read_only; registration never proves
+21 tools and two resources. Default mode is read_only; registration never proves
 host capability. Exact measured Windows native profile: 4.1.128.eafc08c8.
 
 | Tool | Contract |
@@ -25,6 +25,7 @@ host capability. Exact measured Windows native profile: 4.1.128.eafc08c8.
 | `easyeda_preview_change` | binding + strict ChangeOperation; no write; returns preview/digest/revision/hash/epoch/expiry and full expected differences |
 | `easyeda_apply_change` | binding + preview_id + target_digest + base_revision + **strict boolean confirm=true**, controlled_write only |
 | `easyeda_save_and_verify` | Same request/confirmation; known applied preview only; explicit save/disk+canvas waits/reload/fresh whole-project atoms |
+| `easyeda_build_fabrication_package` | `effect=artifact_write` (allowed in `read_only`, zero source mutation); exports native PCB Gerber/Excellon drill/BOM/CPL (+ optional STEP) into sandboxed `EASYEDA_MCP_ARTIFACT_ROOT`, runs native PCB DRC + schematic-PCB parity gates, independently validates all exported artifacts, and atomically publishes a per-file SHA-256 `manifest.json` (`verified` vs strictly isolated `diagnostic_only`) |
 
 ## ChangeOperation
 
@@ -87,9 +88,11 @@ business table, preserving reserved library/identity fields. The Source API writ
 the whole table and may materialize inherited nulls/create target ATTR atoms: the
 preview discloses these.
 
-No independent generic save/reload/solver/export tool is exposed. Unknown
+No independent generic save/reload/solver/order-upload tool is exposed. Unknown
 operation fields and irrelevant fields for the chosen action are forbidden, never
-forwarded to JavaScript.
+forwarded to JavaScript. `easyeda_build_fabrication_package` uses strict boolean
+flags (`include_step`, `allow_diagnostic_on_check_failure`) and only writes into
+the sandboxed artifact root after full-project SHA-256 and unsaved-change checks.
 
 ## Native wire boundary
 

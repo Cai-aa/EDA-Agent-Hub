@@ -22,6 +22,7 @@ class Settings:
     max_files: int = 500
     max_depth: int = 32
     cache_root: Path | None = None
+    artifact_root: Path | None = None
 
     @classmethod
     def from_environment(cls) -> Settings:
@@ -33,10 +34,12 @@ class Settings:
             raise EdaError("INVALID_ARGUMENT", "Unknown transport")
         root = os.getenv("EASYEDA_MCP_WORKSPACE")
         cache = os.getenv("EASYEDA_MCP_CACHE")
+        artifact = os.getenv("EASYEDA_MCP_ARTIFACT_ROOT")
         return cls(workspace=Path(root).absolute() if root else None, mode=mode,
                    cli=os.getenv("EASYEDA_MCP_CLI"), transport=transport,
                    native_mcp=os.getenv("EASYEDA_MCP_NATIVE_MCP") == "1",
-                   cache_root=Path(cache).absolute() if cache else None)
+                   cache_root=Path(cache).absolute() if cache else None,
+                   artifact_root=Path(artifact).absolute() if artifact else None)
 
     def require_workspace(self) -> Path:
         if self.workspace is None:

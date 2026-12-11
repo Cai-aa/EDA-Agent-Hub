@@ -114,12 +114,13 @@ class ChildMCPTransport:
         self.process.stdin.write((json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n").encode())
         await self.process.stdin.drain()
 
-    async def _request(self, method, params):
+    async def _request(self, method, params, *, timeout: float | None = None):
         assert self.process and self.process.stdin and self.process.stdout
         self.sequence += 1
         request_id = self.sequence
+        effective_timeout = self.settings.timeout if timeout is None else timeout
         try:
-            async with asyncio.timeout(self.settings.timeout):
+            async with asyncio.timeout(effective_timeout):
                 self.process.stdin.write((json.dumps({"jsonrpc": "2.0", "id": request_id,
                                                       "method": method, "params": params}) + "\n").encode())
                 await self.process.stdin.drain()
@@ -158,7 +159,7 @@ class ChildMCPTransport:
         guard(operation)
         raise EdaError("UNSUPPORTED_CAPABILITY", "Generic upstream tool calls are not exposed; use the calibrated domain reader")
 
-    async def _vendor_command(self, path: str, inputs: dict):
+    async def _vendor_command(self, path: str, inputs: dict, *, timeout: float | None = None):
         # Internal callers only; not a tool and never a client-controlled path.
         if path == "help":
             tool, arguments = "lceda-pro.help", inputs
@@ -166,7 +167,7 @@ class ChildMCPTransport:
             tool, arguments = "lceda-pro.call", {"path": path, "input": inputs}
         else:
             raise EdaError("UNSUPPORTED_CAPABILITY", "Unregistered native command")
-        value = await self._request("tools/call", {"name": tool, "arguments": arguments})
+        value = await self._request("tools/call", {"name": tool, "arguments": arguments}, timeout=timeout)
         payload = value.get("structuredContent")
         if payload is None:
             content = value.get("content", [])
@@ -185,9 +186,10 @@ class ChildMCPTransport:
             raise EdaError("CHECK_ERROR", "Unknown native MCP command envelope")
         return payload["data"]
 
-    async def _source(self, session_id: str, template: str, args: dict):
+    async def _source(self, session_id: str, template: str, args: dict, *, timeout: float | None = None):
+        effective = self.settings.timeout if timeout is None else timeout
         return await self._vendor_command("invoke", {"session": session_id, "code": template, "args": args,
-                                                    "timeout": max(1, int((self.settings.timeout - 1) * 1000))})
+                                                    "timeout": max(1, int((effective - 1) * 1000))}, timeout=effective)
 
     async def list_sessions(self) -> dict:
         await self.connect()
@@ -485,6 +487,64 @@ class ChildMCPTransport:
                     raise EdaError("OUTCOME_UNKNOWN", "PCB importChanges did not return a verified sync summary; do not retry")
                 return value
             raise EdaError("UNSUPPORTED_CAPABILITY", "Unregistered controlled-write action")
+
+    async def fabrication_preflight(self, target: Target) -> dict:
+        guard("build_fabrication_package", mode=self.settings.mode)
+        if target.connection_epoch != self.epoch:
+            raise EdaError("TARGET_MISMATCH", "Native connection epoch changed; rebind target")
+        await self.connect()
+        if not self.vendor_profile or target.document_kind != "PCB":
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Fabrication export requires the measured native 4.1.128 PCB profile")
+        async with self.lock:
+            result = await self._source(target.session_id, native128.PCB_FABRICATION_PREFLIGHT,
+                                        {"project_id": target.project_id, "document_id": target.document_id})
+        if not isinstance(result, dict):
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Fabrication capability probe returned an invalid envelope")
+        state = native128.envelope(result.get("persist", {}))
+        if state.get("isFolder") is not True:
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Fabrication export requires a local folder project")
+        if state.get("pendingDocs") != [] or state.get("pendingManifest") is not False:
+            raise EdaError("UNSAVED_CHANGES", "Project has unsaved/pending disk writes; save and settle before exporting fabrication files")
+        methods = result.get("methods") if isinstance(result.get("methods"), dict) else {}
+        required = ("gerber", "bom", "cpl", "saveToFs", "drc")
+        if any(methods.get(k) != "function" for k in required):
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Required native PCB manufacture export APIs are unavailable on this host")
+        return {"methods": methods, "persist": state, "client_build": native128.VERSION}
+
+    async def export_fabrication_files(
+        self,
+        target: Target,
+        *,
+        gerber_path: Path,
+        bom_path: Path,
+        cpl_path: Path,
+        step_path: Path | None = None,
+        board_stem: str = "Board",
+    ) -> dict:
+        guard("build_fabrication_package", mode=self.settings.mode)
+        if target.connection_epoch != self.epoch:
+            raise EdaError("TARGET_MISMATCH", "Native connection epoch changed; rebind target")
+        await self.connect()
+        if not self.vendor_profile or target.document_kind != "PCB":
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Fabrication export requires the measured native 4.1.128 PCB profile")
+        export_timeout = max(self.settings.timeout, 60.0 if step_path is not None else 30.0)
+        args = {
+            "project_id": target.project_id,
+            "document_id": target.document_id,
+            "gerber_name": f"{board_stem}_Gerber",
+            "gerber_path": gerber_path.as_posix(),
+            "bom_name": f"{board_stem}_BOM",
+            "bom_path": bom_path.as_posix(),
+            "cpl_name": f"{board_stem}_CPL.csv",
+            "cpl_path": cpl_path.as_posix(),
+            "include_step": step_path is not None,
+            "step_name": f"{board_stem}_3D",
+            "step_path": step_path.as_posix() if step_path is not None else "",
+            "timeout_ms": max(1, int((export_timeout - 2) * 1000)),
+        }
+        async with self.lock:
+            result = await self._source(target.session_id, native128.PCB_FABRICATION_EXPORT, args, timeout=export_timeout)
+        return native128.envelope(result)
 
     async def persist(self, target: Target) -> dict:
         guard("save_and_verify", confirm=True, mode=self.settings.mode)

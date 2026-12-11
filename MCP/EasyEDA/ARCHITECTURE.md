@@ -3,7 +3,7 @@
 ## Decisions and mode boundary
 
 1. Independent Python package; no imports, dependency or source changes in KiCad
-   or ADS. Optional pinned Node/Gateway, routing and manufacturing remain V2.
+   or ADS. Optional pinned Node/Gateway and automated PCB copper routing remain V2.
 2. Default `EASYEDA_MCP_MODE=read_only`. Explicit `controlled_write` enables only
    registered V1 actions after a per-target capability check on a certified build.
    Policy baseline is fully probed V4.1.118+; only 4.1.128.eafc08c8 is measured here.
@@ -20,13 +20,14 @@
 ## Layers
 
 ```text
-strict MCP tools (20) / resources (2)
-  -> settings + closed effect registry + exact target binding
+strict MCP tools (21) / resources (2)
+  -> settings + closed effect registry (read / bind / artifact_write / design_write) + exact target binding
   -> NativeCLI (passive-gated help/search/targeted docs)
-  -> ChildMCPTransport -> measured native128 fixed source templates (SCH + PCB)
+  -> ChildMCPTransport -> measured native128 fixed source templates (SCH + PCB + Fabrication Export)
   -> OfflineTransport -> bounded native/fixture records -> semantic index/diff
   -> authoritative netlist / native SCH & PCB DRC / scoped Delta & parity review
   -> ChangeManager: preview -> guarded apply -> persist + fresh full-atom verify
+  -> fabrication: 5-gate artifact_write -> safe unzip -> independent RS-274X/Excellon/BOM/CPL validation -> SHA-256 manifest + atomic publish
 ```
 
 | Module | Responsibility |
@@ -42,6 +43,7 @@ strict MCP tools (20) / resources (2)
 | library/schematic/pcb | domain authority rules; live PCB views, spatial pad neighborhood window, DRC normalization & schematic-PCB parity |
 | review | requested pin checks + native SCH/PCB check completeness + optional baseline Delta |
 | persistence | immutable plans, single-writer/fence state, target and full-atom persistence verification |
+| fabrication | 5-gate `artifact_write` fabrication export, Zip-Slip/Zip-Bomb safe unzip, independent Gerber/Excellon/BOM/CPL validators, SHA-256 `manifest.json`, and atomic publish |
 
 ## Native wire calibration
 
@@ -217,6 +219,52 @@ notApplicable result is not local disk proof. Protected tab reload happens only 
 confirmed known change and successful save/barriers. No parse/model cache is used for
 verification.
 
+## Fabrication package closed loop (`artifact_write`)
+
+`easyeda_build_fabrication_package` is registered with `effect="artifact_write"`,
+strictly distinct from `design_write`. Because it never modifies the source
+project (verified before and after by full-project SHA-256 disk manifests), it
+may execute in `read_only` mode against a bound native 4.1.128 PCB target under
+five explicit gates:
+
+1. **Sandbox, saved revision & dirty guard**: outputs strictly inside
+   `EASYEDA_MCP_ARTIFACT_ROOT` (or a safe workspace artifact subdirectory),
+   forbidding traversal, symlinks/junctions, UNC, ADS, and any overlap with the
+   source project folder. Verifies canonical local project identity,
+   `getPersistState` quiescence, and live-vs-disk `.epcb2` `COMPONENT`/`PAD_NET`
+   consistency (`UNSAVED_CHANGES`), plus full-project SHA-256 hash invariance
+   (`SOURCE_CHANGED`).
+2. **Native check gate**: requires clean native PCB DRC
+   (`eda.pcb_Drc.checkDetailed`, `status="passed"`, `complete=true`) and
+   matched schematic-to-PCB netlist parity (when the board is associated with a
+   schematic). Failures, truncation (`INCOMPLETE_RESULT`), or unavailable checks
+   block `verified` publishing by default; explicit
+   `allow_diagnostic_on_check_failure=true` isolates output under a distinct
+   `__diagnostic_only` / `diagnostic-*` name with `fabrication_ready=false`.
+3. **Native headless export + safe extraction**: fixed internal template invokes
+   `eda.pcb_ManufactureData.{getGerberFile,getBomFile,getPickAndPlaceFile}` (plus
+   optional `get3DFile` STEP) and `eda.sys_FileSystem.saveFileToFileSystem` into
+   a private staging folder. Never calls ordering/upload URLs or private-only
+   `getManufactureData()`. ZIP extraction enforces Zip-Slip, symlink, entry-count,
+   file-size, total-size, and compression-ratio bounds.
+4. **Independent Python verification**:
+   - RS-274X Gerber: `%FS`, `%MO`, `%ADD`, `G36`/`G37`, `M02*`, core layers,
+     board outline dimensions vs PCB snapshot, coordinate sanity, and
+     non-mechanical `legitimate_empty_layer` handling.
+   - Excellon drill: `METRIC`/`INCH`, `T01C...`, active tools, coordinates,
+     `M30`, PTH/NPTH counts (deduplicating JLCEDA's via-subset `.DRL`), board
+     outline bounds, and pure-SMD zero-drill handling.
+   - BOM: measured UTF-16LE BOM + tab-separated decoding, grouped designators,
+     quantity/field checks, DNP (`Add into BOM=no`) exclusion, and PCB cross-check.
+   - CPL: measured UTF-16LE BOM + tab-separated decoding, unit conversion,
+     layer/rotation/reference-coordinate cross-check against PCB, and board
+     outline containment.
+5. **Hashed manifest & atomic publish**: computes exact byte counts and SHA-256
+   digests for every delivered file in `manifest.json` (with non-DFM/non-sign-off
+   disclaimer) inside `.staging-easyeda-fab-*`, re-verifies zero source drift,
+   and atomically publishes via `os.replace`; any failure cleans staging with
+   zero partial directory residue.
+
 ## Threat model and residual limits
 
 - Fixed subprocess args, shell=False, bounded resources, redacted diagnostics;
@@ -233,5 +281,6 @@ verification.
   builds/platforms, full positional schemas and complete PCB reads remain gaps.
 
 Stable errors include READ_ONLY_MODE, CONFIRMATION_REQUIRED, STALE_PREVIEW,
-UNSUPPORTED_CAPABILITY, TARGET_MISMATCH, SOURCE_CHANGED, OUTCOME_UNKNOWN,
-PERSISTENCE_UNVERIFIED, CHECK_ERROR, RESULT_TOO_LARGE and PATH_ESCAPE.
+UNSUPPORTED_CAPABILITY, TARGET_MISMATCH, SOURCE_CHANGED, UNSAVED_CHANGES,
+OUTCOME_UNKNOWN, PERSISTENCE_UNVERIFIED, CHECK_ERROR, RESULT_TOO_LARGE and
+PATH_ESCAPE.

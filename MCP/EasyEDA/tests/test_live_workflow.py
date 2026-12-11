@@ -672,3 +672,233 @@ def test_live_pcb_readonly_drc_delta_move_guards_and_sync(monkeypatch):
                 owned.remove(sid)
     assert not root.exists() and not owned
     print("LIVE_PCB owned_sessions_destroyed=true temporary_project_removed=true")
+
+
+def test_live_fabrication_package_and_outer_stdio(monkeypatch):
+    """Real 4.1.128 fabrication closed loop: blocked DRC, diagnostic isolation, clean verified package, and outer stdio MCP."""
+    import hashlib
+    import subprocess
+    import sys
+    import time
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    owned = set()
+    exe = select_installation(Settings())["exe"]
+
+    def cli(*args):
+        process = subprocess.run([exe, *args], shell=False, capture_output=True, timeout=120)
+        assert len(process.stdout) < 512_000
+        result = json.loads(process.stdout)
+        assert result.get("ok") is True, result
+        return result["value"]
+
+    def open_project(path):
+        result = cli("open", "--path", str(path), "--headless", "true")
+        owned.add(result["sessionId"])
+        return result["sessionId"]
+
+    def focus(sid, doc_id):
+        deadline = time.monotonic() + 45
+        while cli("invoke", "--session", sid, "--code", "return await eda.dmt_Project.getReadyState();") != "ready":
+            assert time.monotonic() < deadline
+            time.sleep(0.25)
+        return cli("invoke", "--session", sid, "--code", OPEN_PAGE, "--args", json.dumps({"page": doc_id}))
+
+    def verify_manifest_on_disk(res):
+        pkg_dir = Path(res["package_dir"])
+        mf_path = Path(res["manifest_path"])
+        assert pkg_dir.is_dir() and mf_path.is_file()
+        assert hashlib.sha256(mf_path.read_bytes()).hexdigest() == res["manifest_sha256"]
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        assert len(mf["files"]) >= 10
+        for rel, meta in mf["files"].items():
+            fp = pkg_dir / rel
+            assert fp.is_file(), f"Missing manifest file: {rel}"
+            assert fp.stat().st_size == meta["bytes"]
+            assert hashlib.sha256(fp.read_bytes()).hexdigest() == meta["sha256"]
+        return mf
+
+    async def scenario(root, project, art_root):
+        sid = open_project(project)
+        focus(sid, PAGE)
+        ro_config = Settings(workspace=root, artifact_root=art_root, native_mcp=True, timeout=60, mode="read_only")
+        s = Sessions(ro_config)
+        manager = ChangeManager(s)
+        monkeypatch.setattr(server, "settings", ro_config)
+        monkeypatch.setattr(server, "sessions", s)
+        monkeypatch.setattr(server, "changes", manager)
+        try:
+            await server.easyeda_list_sessions(transport="native")
+            sch_bind = await server.easyeda_bind_target(session_id=sid, document_id=PAGE)
+            pcb_bind = await server.easyeda_bind_target(session_id=sid, document_id=PCB)
+            bs, bp = sch_bind["binding_id"], pcb_bind["binding_id"]
+
+            # Capture schematic netlist first
+            nets = await server.easyeda_query_schematic_nets(binding_id=bs)
+            assert nets["authoritative"] is True
+
+            # 1. Switch to unsynced fixture PCB (has real DRC Netlist Error + parity mismatch)
+            focus(sid, PCB)
+            before_unsynced = manifest(project, ro_config)
+
+            blocked = await server.easyeda_build_fabrication_package(binding_id=bp, package_name="unsynced_pkg")
+            assert blocked.get("status") == "blocked", blocked
+            assert blocked["fabrication_ready"] is False and blocked["package_dir"] is None
+            assert not (art_root / "unsynced_pkg").exists()
+            assert not list(art_root.glob(".staging-*"))
+            assert manifest(project, ro_config) == before_unsynced
+
+            diag = await server.easyeda_build_fabrication_package(
+                binding_id=bp, package_name="unsynced_pkg", allow_diagnostic_on_check_failure=True
+            )
+            assert diag.get("status") == "diagnostic_only", diag
+            assert diag["fabrication_ready"] is False
+            assert Path(diag["package_dir"]).name == "unsynced_pkg__diagnostic_only"
+            assert not (art_root / "unsynced_pkg").exists()
+            diag_mf = verify_manifest_on_disk(diag)
+            assert diag_mf["package_status"] == "diagnostic_only" and diag_mf["fabrication_ready"] is False
+            assert manifest(project, ro_config) == before_unsynced
+            print("LIVE_FAB blocked_on_drc=true diagnostic_isolated=true source_unchanged_before_clean=true")
+
+            # 2. Prepare a genuinely clean DRC-passing board inside this disposable test project:
+            #    sync schematic -> position R1/R2/R3 well inside closed 50x40mm board outline -> route MCP_TEST with PTH via + NPTH hole -> save
+            cli("invoke", "--session", sid, "--code", """
+                const boards = await eda.dmt_Board.getAllBoardsInfo();
+                const schUuid = boards[0].schematic.uuid;
+                const ok = await eda.pcb_Document.importChanges(schUuid, true);
+                if (ok !== true) throw new Error('importChanges failed');
+                const comps = await eda.pcb_PrimitiveComponent.getAll();
+                const byDes = Object.fromEntries(comps.map(c => [c.getState_Designator(), c.getState_PrimitiveId()]));
+                // Position all components well inside [200..2200] x [200..1800] mil (50.8 x 40.64 mm)
+                await eda.pcb_PrimitiveComponent.modify(byDes['R1'], {x: 1000, y: 1000, rotation: 0, layer: 1});
+                await eda.pcb_PrimitiveComponent.modify(byDes['R2'], {x: 1300, y: 1000, rotation: 90, layer: 1});
+                await eda.pcb_PrimitiveComponent.modify(byDes['R3'], {x: 1600, y: 1000, rotation: 180, layer: 2});
+
+                const poly = eda.pcb_MathPolygon.createPolygon([200, 200, 'L', 2200, 200, 2200, 1800, 200, 1800, 200, 200]);
+                await eda.pcb_PrimitivePolyline.create('', 11, poly, 10, false);
+
+                // Route R1.2 -> R2.1 on MCP_TEST south at y=900 (clearing R2 pads) with a PTH via + NPTH mounting hole
+                const r1Pins = await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(byDes['R1']);
+                const r2Pins = await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(byDes['R2']);
+                const p1 = r1Pins.find(p => p.getState_Net() === 'MCP_TEST');
+                const p2 = r2Pins.find(p => p.getState_Net() === 'MCP_TEST');
+                await eda.pcb_PrimitiveLine.create('MCP_TEST', 1, p1.getState_X(), p1.getState_Y(), p1.getState_X(), 900, 10, false);
+                await eda.pcb_PrimitiveLine.create('MCP_TEST', 1, p1.getState_X(), 900, p2.getState_X(), 900, 10, false);
+                await eda.pcb_PrimitiveLine.create('MCP_TEST', 1, p2.getState_X(), 900, p2.getState_X(), p2.getState_Y(), 10, false);
+                await eda.pcb_PrimitiveVia.create('MCP_TEST', 1150, 900, 12, 24);
+                await eda.pcb_PrimitivePad.create(12, 'H1', 500, 500, 0, ['ELLIPSE', 80, 80], '', ['ROUND', 80], 0, 0, 0, false, false, false);
+
+                const proj = await eda.dmt_Project.getCurrentProjectInfo();
+                if (!(await eda.pcb_Document.save())) throw new Error('pcb save failed');
+                const pr = await eda.sch_SourceDocument.waitForPersistReady({projectId: proj.uuid, timeoutMs: 15000});
+                if (pr?.ok !== true) throw new Error('waitForPersistReady failed');
+                const drc = await eda.pcb_Drc.checkDetailed({includeGroups: true});
+                return {state: drc.state, totalCount: drc.totalCount, violations: drc.violations};
+            """)
+
+            # Re-check clean PCB in read_only mode and build verified package (with optional STEP)
+            before_clean = manifest(project, ro_config)
+            verified = await server.easyeda_build_fabrication_package(
+                binding_id=bp, package_name="verified_rev1", include_step=True
+            )
+            assert verified.get("status") == "verified", verified
+            assert verified["package_status"] == "verified"
+            assert verified["fabrication_ready"] is True
+            assert verified["effect"] == "artifact_write"
+            assert verified["source_unchanged"] is True
+            assert manifest(project, ro_config) == before_clean
+            assert not list(art_root.glob(".staging-*"))
+
+            mf = verify_manifest_on_disk(verified)
+            assert mf["package_status"] == "verified" and mf["fabrication_ready"] is True
+            assert mf["validation"]["overall_passed"] is True
+            assert mf["validation"]["gerber"]["passed"] is True
+            assert mf["validation"]["gerber"]["units"] == "mm"
+            assert mf["validation"]["drill"]["passed"] is True
+            assert mf["validation"]["drill"]["pth_hole_count"] >= 1
+            assert mf["validation"]["drill"]["npth_hole_count"] >= 1
+            assert mf["validation"]["bom"]["passed"] is True
+            assert mf["validation"]["bom"]["designator_count"] == 3
+            assert mf["validation"]["cpl"]["passed"] is True
+            assert mf["validation"]["cpl"]["row_count"] == 3
+            assert "3d/board.step" in mf["files"]
+            print("LIVE_FAB verified_package_with_step=true gerber_drill_bom_cpl_validated=true manifest_sha256_verified=true source_unchanged=true")
+        finally:
+            await s.native.close()
+
+        # 3. Outer real Python stdio MCP ClientSession end-to-end in read_only mode!
+        focus(sid, PAGE)
+        env = dict(os.environ)
+        env.update(
+            EASYEDA_MCP_WORKSPACE=str(root),
+            EASYEDA_MCP_ARTIFACT_ROOT=str(art_root),
+            EASYEDA_MCP_MODE="read_only",
+            EASYEDA_MCP_TRANSPORT="native",
+            EASYEDA_MCP_NATIVE_MCP="1",
+            PYTHONUTF8="1",
+        )
+        env.pop("EASYEDA_MCP_CACHE", None)
+        params = StdioServerParameters(
+            command=sys.executable, args=["-m", "easyeda_agent_mcp"],
+            cwd=str(Path(__file__).resolve().parents[1]), env=env,
+        )
+        before_stdio = manifest(project, ro_config)
+        async with stdio_client(params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as client:
+                await client.initialize()
+                tools = await client.list_tools()
+                assert len(tools.tools) == 21
+
+                async def call(tool_name, **kwargs):
+                    raw = await client.call_tool(tool_name, kwargs)
+                    assert not raw.is_error, raw
+                    val = raw.structured_content or json.loads(raw.content[0].text)
+                    if set(val) == {"result"} and isinstance(val["result"], dict):
+                        val = val["result"]
+                    return val
+
+                sess_list = await call("easyeda_list_sessions", transport="native")
+                assert any(item["session_id"] == sid for item in sess_list["sessions"])
+                sch_b = await call("easyeda_bind_target", session_id=sid, document_id=PAGE)
+                pcb_b = await call("easyeda_bind_target", session_id=sid, document_id=PCB)
+                sch_nets = await call("easyeda_query_schematic_nets", binding_id=sch_b["binding_id"])
+                assert sch_nets["authoritative"] is True
+
+                focus(sid, PCB)
+                # Sandbox escape rejection over real MCP stdio
+                esc = await call("easyeda_build_fabrication_package", binding_id=pcb_b["binding_id"], output_dir="../escape")
+                assert esc["error"]["code"] == "PATH_ESCAPE"
+
+                # Verified fabrication package over real MCP stdio
+                stdio_fab = await call(
+                    "easyeda_build_fabrication_package",
+                    binding_id=pcb_b["binding_id"],
+                    package_name="stdio_verified_pkg",
+                )
+                assert stdio_fab.get("status") == "verified", stdio_fab
+                assert stdio_fab["fabrication_ready"] is True
+                stdio_mf = verify_manifest_on_disk(stdio_fab)
+                assert stdio_mf["package_status"] == "verified"
+                assert stdio_mf["validation"]["overall_passed"] is True
+        assert manifest(project, ro_config) == before_stdio
+        assert not list(art_root.glob(".staging-*"))
+        print("LIVE_FAB_STDIO outer_stdio_verified_package=true sandbox_escape_blocked=true source_unchanged=true")
+
+    with tempfile.TemporaryDirectory(prefix="easyeda-mcp-live-test-") as directory:
+        root = Path(directory)
+        project = root / "fab_live.eprj3"
+        art_root = root / "artifacts"
+        art_root.mkdir()
+        shutil.copytree(FIXTURE, project)
+        try:
+            asyncio.run(scenario(root, project, art_root))
+        finally:
+            for item in cli("session", "list"):
+                if item.get("origin") == "cli" and item.get("path") == str(project) and item.get("status") == "alive":
+                    owned.add(item["sessionId"])
+            for sid in list(owned):
+                cli("session", "close", "--session", sid, "--destroy", "true")
+                owned.remove(sid)
+    assert not root.exists() and not owned
+    print("LIVE_FAB owned_sessions_destroyed=true temporary_project_removed=true")

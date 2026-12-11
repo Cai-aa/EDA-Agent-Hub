@@ -10,7 +10,7 @@ automatic extension installation or client configuration changes.
 
 ## Verified scope
 
-- 20 typed tools, two resources, strict session/document/epoch binding.
+- 21 typed tools, two resources, strict session/document/epoch binding.
 - Windows **JLCEDA 4.1.128.eafc08c8**: real official CLI and child MCP mapping,
   schematic Source reads, true pin geometry, official `eda.sch_Netlist`, native
   schematic DRC, library search/read, **native PCB reads** (components, pads,
@@ -46,10 +46,20 @@ automatic extension installation or client configuration changes.
       existing matched component poses & copper/outline primitives, and verifying
       full post-sync parity & fresh disk `.epcb2` `COMPONENT`/`ATTR`/`PAD_NET`
       atoms.
+- **Fabrication package export & independent verification closed loop**
+  (`easyeda_build_fabrication_package`, `effect="artifact_write"`): runs safely
+  in `read_only` mode without modifying source project files (full-project
+  SHA-256 verified identical before/after). Exports headless Gerber + Excellon
+  drill zip, UTF-16LE TSV BOM, UTF-16LE TSV Pick-and-Place (CPL), and optional
+  3D STEP into sandboxed `EASYEDA_MCP_ARTIFACT_ROOT` (never the source project),
+  gates `verified` release on clean native PCB DRC + schematic-PCB parity +
+  saved disk sync, validates every artifact independently in Python with
+  Zip-Slip/Zip-Bomb guards, and atomically publishes a per-file SHA-256
+  `manifest.json` (`verified` vs strictly isolated `diagnostic_only`).
 - Connected-component movement (schematic or PCB with attached copper), locked
   PCB movement, multi-part/cross-page wiring, multi-part placement, PCB copper
-  routing/pour, Gateway, and manufacturing automation remain
-  **UNSUPPORTED_CAPABILITY**. See measured limitations, not blanket claims.
+  routing/pour, native panel reads/writes, Gateway, and automated ordering/upload
+  remain **UNSUPPORTED_CAPABILITY**. See measured limitations, not blanket claims.
 
 Only official `eda.sch_Netlist` establishes actual pin connectivity. Offline
 labels/geometry are never proof of connectivity, NC, ERC/DRC or manufacturability.
