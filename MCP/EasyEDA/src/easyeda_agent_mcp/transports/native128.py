@@ -60,6 +60,9 @@ return {methods:[typeof eda.sch_SourcePrimitiveComponent.update,typeof eda.sch_D
  typeof eda.sch_SourceDocument.waitForPersistReady,typeof eda.sch_SourceDocument.getPersistState,
  typeof eda.sch_Document.waitForAllDocsConsistent,typeof eda.dmt_EditorControl.closeDocument,
  typeof eda.dmt_EditorControl.openDocument,typeof eda.dmt_EditorControl.waitForDocumentReady],
+ extended:{
+  place_component:[typeof eda.sch_SourcePrimitiveComponent.add,typeof eda.lib_Device.get,typeof eda.lib_Symbol.getGeometry],
+  connect_pins:[typeof eda.sch_SourcePrimitiveWire.add,typeof eda.sch_SourcePin.getGeometry]},
  persist:await eda.sch_SourceDocument.getPersistState({projectId:a.project_id})};
 """
 UPDATE = PREAMBLE + SNAPSHOT_FUNCTION + """
@@ -79,6 +82,38 @@ else if(a.action==='set_component_properties'){
 }else throw new Error('UNSUPPORTED_CAPABILITY');
 if(!Number.isFinite(a.expires_at_ms)||Date.now()>=a.expires_at_ms) throw new Error('STALE_PREVIEW');
 return await eda.sch_SourcePrimitiveComponent.update(options);
+"""
+PLACE = PREAMBLE + SNAPSHOT_FUNCTION + """
+const canonical=v=>JSON.stringify(v,(_,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
+const before=await readSnapshot();
+if(canonical(before)!==canonical(a.expected)) throw new Error('SOURCE_CHANGED: snapshot drift');
+const focus=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if(focus?.uuid!==a.document_id||focus?.parentProjectUuid!==a.project_id) throw new Error('TARGET_MISMATCH');
+const dev=await eda.lib_Device.get(a.device_uuid,a.library_uuid);
+if(!dev||dev.uuid!==a.device_uuid||dev.libraryUuid!==a.library_uuid||dev.name!==a.device_name) throw new Error('TARGET_MISMATCH: library device changed');
+const options={...identity,libraryUuid:a.library_uuid,name:a.device_name,x:a.x,y:a.y,rotation:a.rotation,mirror:a.mirror};
+if(a.designator) options.designator=a.designator;
+if(a.properties&&Object.keys(a.properties).length>0) options.properties=a.properties;
+if(!Number.isFinite(a.expires_at_ms)||Date.now()>=a.expires_at_ms) throw new Error('STALE_PREVIEW');
+return await eda.sch_SourcePrimitiveComponent.add(options);
+"""
+CONNECT = PREAMBLE + SNAPSHOT_FUNCTION + """
+const canonical=v=>JSON.stringify(v,(_,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
+const before=await readSnapshot();
+if(canonical(before)!==canonical(a.expected)) throw new Error('SOURCE_CHANGED: snapshot drift');
+const focus=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if(focus?.uuid!==a.document_id||focus?.parentProjectUuid!==a.project_id) throw new Error('TARGET_MISMATCH');
+if(!Array.isArray(a.wires)||a.wires.length<1||a.wires.length>2) throw new Error('INVALID_ARGUMENT');
+if(!Number.isFinite(a.expires_at_ms)||Date.now()>=a.expires_at_ms) throw new Error('STALE_PREVIEW');
+const created=[];
+for(const wire of a.wires){
+ const options={...identity,line:wire.line};
+ if(wire.net) options.net=wire.net;
+ const res=await eda.sch_SourcePrimitiveWire.add(options);
+ if(res?.ok!==true||!res.value?.primitiveId) return res;
+ created.push(res.value);
+}
+return {ok:true,value:{wires:created}};
 """
 PERSIST = PREAMBLE + """
 const saved=await eda.sch_Document.save();
@@ -155,8 +190,70 @@ def envelope(value):
                 raise EdaError("PERSISTENCE_UNVERIFIED", "Native save/Barrier/reload did not complete")
             if marker == "TARGET_MISMATCH":
                 raise EdaError("TARGET_MISMATCH", "Native current project/page no longer matches binding")
+            if marker == "INVALID_ARGUMENT":
+                raise EdaError("INVALID_ARGUMENT", "Native invocation rejected invalid operation arguments")
         raise EdaError("CHECK_ERROR", "Native execution failed; business result is unavailable")
     return value["value"]
+
+
+def transform_pin(px: float, py: float, x: float, y: float, rotation: int = 0, mirror: bool = False) -> tuple[float, float]:
+    """Measured 4.1.128 symbol->page pin transform: CCW rotation, then optional X-mirror, then translate."""
+    if rotation == 0:
+        rx, ry = px, py
+    elif rotation == 90:
+        rx, ry = -py, px
+    elif rotation == 180:
+        rx, ry = -px, -py
+    elif rotation == 270:
+        rx, ry = py, -px
+    else:
+        raise EdaError("INVALID_ARGUMENT", "Rotation must be 0, 90, 180, or 270 degrees")
+    if mirror:
+        rx = -rx
+    return x + rx, y + ry
+
+
+def placement_eligibility(device: dict, geometry: dict) -> dict:
+    """Certify single-part electrical schematic placement eligibility from real library readback."""
+    assoc = device.get("association") if isinstance(device, dict) else None
+    symbol = assoc.get("symbol") if isinstance(assoc, dict) else None
+    footprint = assoc.get("footprint") if isinstance(assoc, dict) else None
+    sub_parts = device.get("subPartNames") if isinstance(device, dict) else None
+    pins = geometry.get("pins") if isinstance(geometry, dict) else None
+    reasons: list[str] = []
+    symbol_type = symbol.get("type") if isinstance(symbol, dict) else None
+    if symbol_type != 2:
+        reasons.append("Symbol type is not an electrical COMPONENT (type=2)")
+    if not isinstance(sub_parts, list) or len(sub_parts) > 1:
+        reasons.append("Only single-part devices are certified for placement")
+    pin_list = []
+    seen_numbers: set[str] = set()
+    if not isinstance(pins, list) or not pins:
+        reasons.append("Symbol geometry has no certified real pins")
+    else:
+        for pin in pins:
+            if (not isinstance(pin, dict) or not isinstance(pin.get("pinNumber"), str) or not pin["pinNumber"]
+                    or not isinstance(pin.get("pinName"), str) or not isinstance(pin.get("x"), (int, float))
+                    or isinstance(pin.get("x"), bool) or not isinstance(pin.get("y"), (int, float))
+                    or isinstance(pin.get("y"), bool)):
+                reasons.append("Symbol geometry contains malformed pin record")
+                break
+            if pin["pinNumber"] in seen_numbers:
+                reasons.append("Duplicate pin number in symbol geometry")
+                break
+            seen_numbers.add(pin["pinNumber"])
+            pin_list.append({"pinNumber": pin["pinNumber"], "pinName": pin["pinName"],
+                             "x": pin["x"], "y": pin["y"], "side": pin.get("side", "unknown")})
+    return {
+        "eligible": not reasons,
+        "reasons": reasons,
+        "single_part": isinstance(sub_parts, list) and len(sub_parts) <= 1,
+        "symbol_type": symbol_type,
+        "sub_part_name": sub_parts[0] if isinstance(sub_parts, list) and len(sub_parts) == 1 else None,
+        "pin_count": len(pin_list),
+        "pins": pin_list,
+        "footprint_associated": isinstance(footprint, dict) and bool(footprint.get("uuid")) and bool(footprint.get("libraryUuid")),
+    }
 
 
 def digest(value) -> str:

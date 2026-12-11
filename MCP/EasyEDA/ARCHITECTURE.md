@@ -156,27 +156,42 @@ uncertain outcome. Unsettled edits also fence the entire project because atom
 verification uses a whole-project baseline; other projects may proceed only while
 no uncertain outcome exists anywhere in this server.
 
-Enabled actions: set_component_properties (bounded business properties; binding/
-identity fields reserved) and disconnected-component move (raw 0.01-inch x/y).
-Both require a direct single-part native up-axis component/attribute storage
-profile; multipart/group propagation and missing real pins are refused. Local
-canonical folder-path SHA-256 must match the measured project identity, not
-manifest.uuid or an unverified session path alias.
+Enabled actions:
+- `set_component_properties` (bounded business properties; binding/identity fields reserved)
+- `move_component` (disconnected single-part components with real pins; raw 0.01-inch x/y)
+- `place_component` (single-part electrical components with `symbol.type == 2` and real
+  in-session library search/readback via `library_uuid` + `device_uuid`; predicts exact
+  placed pin coordinates using the measured 4.1.128 CCW-rotation + X-mirror transform,
+  rejects pin/wire collisions, and during fresh disk verification allows only the single new
+  `COMPONENT` atom, its child `ATTR`s, and newly imported `DEVICE`/`SYMBOL`/`FOOTPRINT`
+  scopes whose `DOCHEAD.docType` and `META.source` match the exact preflight-verified
+  `uuid|libraryUuid` provenance and component bindings)
+- `connect_pins` (same-page real schematic pin endpoints resolved from
+  `SCH_SourcePin.getGeometry` and `SCH_SourcePrimitiveComponent.get`; rejects nonexistent
+  pins, cross-page/multipart/duplicate-pin ambiguity, conflicting nets, and anonymous `$...`
+  existing nets; plans collision-free orthogonal wires or outward net-label stubs via
+  `SCH_SourcePrimitiveWire.add`; verifies exact new `WIRE`/`LINE`/`ATTR(NET)` atoms on fresh
+  disk and authoritative same-net electrical connectivity with zero unintended third-pin net
+  changes via official `SCH_Netlist.getNetlist('JLCEDA')`)
+
+All four actions require a direct single-part native up-axis schematic storage profile and
+local canonical folder-path SHA-256 matching the measured project identity, not manifest.uuid
+or an unverified session path alias.
 Source properties are whole-table writes, so the preview explicitly includes
 inherited values materialized on the same component. Disk verification allows
-only those predicted values/target ATTR creation or the planned component/attribute
-translation. Fresh disk target property values, component coordinates and dependent
-attribute translations must actually match the plan: unchanged old disk data
-cannot pass merely because Source cache and both barriers claim success.
-Every unrelated atom, opaque record and unparsed file must match.
+only those predicted values/target ATTR creation, the planned component/attribute
+translation, the provenance-bound placement/library copies, or the planned
+wire/line/net atoms. Fresh disk target state must actually match the plan:
+unchanged old disk data cannot pass merely because Source cache and both barriers
+claim success. Every unrelated atom, opaque record and unparsed file must match.
 Document writer clocks and explicitly documented drawing update timestamps are
 not engineering edits. Fresh Source/netlist must equal the expected complete
-component snapshot, including non-target components and pins.
+component and connectivity state, including non-target components and pins.
 
-Placement, connect_pins and connected movement remain unsupported because their
-complete library allocation/pin-pad/wire-atom planning is not certified. Setup API
-success on a test project is not downstream enablement. General standalone save,
-reload and routing effects remain closed; they cannot bypass the manager.
+Connected movement, cross-page wiring, multi-part placement/wiring, complex obstacle
+autorouting beyond collision-free orthogonal/stub planning, and all native PCB/panel
+engineering reads/writes remain unsupported. General standalone save, reload and
+routing effects remain closed; they cannot bypass the manager.
 
 Both persistence chains matter: Source waitForPersistReady and getPersistState
 must establish local disk quiescence, while sch_Document.waitForAllDocsConsistent

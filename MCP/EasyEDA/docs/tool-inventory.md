@@ -16,7 +16,7 @@ host capability. Exact measured Windows native profile: 4.1.128.eafc08c8.
 | `easyeda_inspect_document` | Offline entities/opaque provenance or current-page Source components and netlist snapshot; bounded pages |
 | `easyeda_inspect_pins` | Exact component; native real Source geometry or incomplete offline static declarations |
 | `easyeda_search_library` | Native bounded search, records actual device/library references; no place/install |
-| `easyeda_inspect_library_device` | Previously searched device in same session; actual device and symbol geometry, pin-to-pad placement certification still unverified |
+| `easyeda_inspect_library_device` | Previously searched device in same session; actual device, symbol geometry, and `placement_eligibility` for single-part schematic placement |
 | `easyeda_query_schematic_nets` | Only official eda.sch_Netlist; page/Unique ID/subpart/pin association, no inferred networks |
 | `easyeda_check_design` | Detailed same-target/revision native DRC; offline unavailable |
 | `easyeda_compare_designs` | Workspace-contained saved projects, bounded semantic/static-network/opaque comparison; authoritative=false |
@@ -37,18 +37,37 @@ Enabled schematic actions:
 {"action":"move_component","component_id":"<real disconnected id>","x":310,"y":110}
 ```
 
-Coordinates are native **0.01 inch**. Move requires real nonempty pin membership
-and does not reroute connected pins. V1 requires direct native up-axis single-part
-component/attribute storage and a certified local folder-path/project identity;
-opaque target storage or multipart/group propagation is unsupported.
-Properties are merged into the current effective business table, preserving
-reserved library/identity fields. The Source API writes the whole table and may
-materialize inherited nulls/create target ATTR atoms: the preview discloses these.
+```json
+{"action":"place_component","library_uuid":"<searched library uuid>","device_uuid":"<searched device uuid>","x":440,"y":220,"rotation":90,"mirror":false,"designator":"SW1","properties":{"Value":"LIVE_SW"}}
+```
 
-`place_component` and `connect_pins` are recognized gated action names but return
-UNSUPPORTED_CAPABILITY; full library pin-pad and allocation/wiring atom plans are
-not certified. No independent generic save/reload/solver/export tool is exposed.
-Unknown operation fields are forbidden, not forwarded to JavaScript.
+```json
+{"action":"connect_pins","from_pin":{"component_id":"<c1>","pin":"2","page":"<page>"},"to_pin":{"component_id":"<c2>","pin":"1","page":"<page>"},"net":"NET_SW_LINK","strategy":"auto","waypoints":[[120,140],[180,140]]}
+```
+
+Coordinates are native **0.01 inch** (`yAxisDirection="up"`). Move requires real
+nonempty pin membership and does not reroute connected pins. `place_component`
+requires in-session library search/readback (`library_uuid` + `device_uuid`),
+single-part electrical component eligibility (`symbol.type == 2`), orthogonal
+rotation (`0/90/180/270`), collision-free predicted pins, and provenance-bound
+verification of any newly imported `DEVICE`/`SYMBOL`/`FOOTPRINT` library copies.
+`connect_pins` resolves real pin endpoints from `SCH_SourcePin.getGeometry` (never
+accepting guessed pin coordinates), rejects nonexistent pins, cross-page/multi-part/
+duplicate-pin ambiguity, conflicting existing nets, and anonymous `$...` nets,
+supports `strategy` in `auto | wire | net_label` (plus optional orthogonal
+`waypoints` for `wire`), verifies exact `WIRE`/`LINE`/`ATTR(NET)` atoms on disk,
+and verifies authoritative same-net electrical connectivity via `eda.sch_Netlist`.
+
+All four actions require direct native up-axis single-part storage and a certified
+local folder-path/project identity; opaque target storage or multipart/group
+propagation is unsupported. Properties are merged into the current effective
+business table, preserving reserved library/identity fields. The Source API writes
+the whole table and may materialize inherited nulls/create target ATTR atoms: the
+preview discloses these.
+
+No independent generic save/reload/solver/export tool is exposed. Unknown
+operation fields and irrelevant fields for the chosen action are forbidden, never
+forwarded to JavaScript.
 
 ## Native wire boundary
 

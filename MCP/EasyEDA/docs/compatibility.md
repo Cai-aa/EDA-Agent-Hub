@@ -97,10 +97,11 @@ result is discarded. Write requests enter OUTCOME_UNKNOWN and are never retried.
 | Schematic component Source + pin geometry | live-verified on local folder project |
 | Official `sch_Netlist.getNetlist('JLCEDA')` | live-verified, JSON version 2.0.0; `components` is an object and pin networks live in `pinInfoMap` |
 | Native DRC / review | live-verified; intentional floating-pin warnings remain findings, never passed |
-| Library search / device / symbol geometry | live-verified search/get and symbol geometry; get uses device.association.symbol, not search's top-level symbol; placement pin-to-pad certification incomplete |
+| Library search / device / symbol geometry | live-verified search/get and symbol geometry; get uses device.association.symbol, not search's top-level symbol; single-part symbol geometry verified for schematic placement; PCB pin-to-pad remapping remains uncertified |
 | `set_component_properties` | live-verified preview/apply/save/barriers/reload/fresh atoms/full session reopen |
 | `move_component` | same chain live-verified **only on unconnected single-part schematic components with real pins** |
-| `place_component` / `connect_pins` | native APIs exist and were used for disposable fixture setup; **adapter UNSUPPORTED_CAPABILITY**, full plan/mapping certification not complete |
+| `place_component` | live-verified preview/apply/save/barriers/reload/fresh atoms/full session reopen **only for single-part electrical components (`symbol.type=2`) backed by in-session library search/readback**, with provenance-bound `DEVICE`/`SYMBOL`/`FOOTPRINT` import verification and measured CCW-rotation + X-mirror pin prediction |
+| `connect_pins` | live-verified preview/apply/save/barriers/reload/fresh atoms/full session reopen **only for same-page single-part real pins** resolved from `SCH_SourcePin.getGeometry`; supports collision-free orthogonal wires and outward net-label stubs via `SCH_SourcePrimitiveWire.add`, verified by official `SCH_Netlist` (`pinInfoMap`) and whole-project atom checks |
 | PCB inspection/writes | actual PCB with library footprint captured offline; live PCB domain adapter unsupported |
 | Actual `.eprj3` parsing/diff | header/object subset measured; keyed PAD_NET and LINE semantics, unknowns opaque |
 | Historical positional arrays | retained opaque; no vendor slot table is certified |
@@ -115,15 +116,23 @@ blanket permission for all V4 versions. This deliverable certifies the exact loc
 
 ## Known certification limits
 
-- Placement created engineering-library SYMBOL/FOOTPRINT/DEVICE copies and
-  inherited properties; Source `properties` writes materialize inherited null
-  values and may create new ATTR atoms. V1 property previews disclose that
-  materialization, and verification permits only predicted values on the target.
-- General placement still needs certified library pin-to-pad mapping plus a full
-  allocation/remap plan for those new library and component atoms. General pin
-  wiring additionally needs a certified complete Source LINE/WIRE/NET/ATTR delta
-  and connectivity comparison. Neither is advertised as enabled just because a
-  direct setup API call succeeded.
+- Placement imports engineering-library `SYMBOL`/`FOOTPRINT`/`DEVICE` copies into
+  the target `.esch2` when the device is not already in the project library; disk
+  verification binds each newly imported scope strictly to the preflight-verified
+  `META.source` (`<uuid>|<libraryUuid>`) and the placed component's `Device`/`Symbol`/
+  `Footprint` references. Multi-part placement (`len(subPartNames) > 1`), non-electrical
+  symbols (`symbol.type != 2`), and PCB-level pin-to-pad remapping remain unsupported.
+- `connect_pins` uses `SCH_SourcePrimitiveWire.add` (never guessing pin coordinates;
+  always resolving from `SCH_SourcePin.getGeometry`). Measured on 4.1.128: attaching an
+  unnamed second wire to an already-wired pin produces `SHOWDANDLING` and does not merge
+  into the existing net, whereas either a named outward stub wire (joining a named net) or
+  a collision-free orthogonal wire on unconnected pins merges cleanly with zero introduced
+  DRC warnings. Cross-page wiring, multi-part component wiring, merging two conflicting
+  existing nets, connecting to anonymous `$...` auto-nets, and complex maze autorouting
+  remain `UNSUPPORTED_CAPABILITY`.
+- Source `properties` writes materialize inherited null values and may create new
+  ATTR atoms. V1 property previews disclose that materialization, and verification
+  permits only predicted values on the target.
 - V1 additionally requires direct native up-axis target component/attribute storage
   and the measured project identity SHA-256 of the canonical folder path. A missing
   path association, multipart/group propagation or opaque target storage is
