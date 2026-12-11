@@ -611,6 +611,9 @@ def format_pcb_document_view(snapshot: dict, *, parity: dict | None = None) -> d
             "track_line_count": len(snapshot.get("lines") or []),
             "track_arc_count": len(snapshot.get("arcs") or []),
             "via_count": len(snapshot.get("vias") or []),
+            "pour_count": len(snapshot.get("pours") or []),
+            "poured_count": len(snapshot.get("poured") or []),
+            "ratline_count": len((snapshot.get("ratlines") or {}).get("items") or []),
             "free_pad_count": len(snapshot.get("freePads") or []),
             "net_count": len(snapshot.get("nets") or []),
             "nets": snapshot.get("nets") or [],
@@ -619,7 +622,7 @@ def format_pcb_document_view(snapshot: dict, *, parity: dict | None = None) -> d
             "status": "unavailable",
             "reason": "Run easyeda_query_schematic_nets on the schematic page (or pass schematic_netlist) for per-pin schematic-to-PCB parity",
         },
-        "coverage": "Live PCB components, pads, layers, board outline, copper lines/arcs/vias summary, and PCB nets; read-only via waitForDocumentReady",
+        "coverage": "Live PCB components, pads, layers, board outline, copper lines/arcs/vias/pours/ratlines summary, and PCB nets; read-only via waitForDocumentReady",
     }
 
 
@@ -639,6 +642,8 @@ def format_pcb_project_view(snapshot: dict, *, parity: dict | None = None) -> di
             "track_lines": len(snapshot.get("lines") or []),
             "track_arcs": len(snapshot.get("arcs") or []),
             "vias": len(snapshot.get("vias") or []),
+            "pours": len(snapshot.get("pours") or []),
+            "ratlines": len((snapshot.get("ratlines") or {}).get("items") or []),
             "nets": len(snapshot.get("nets") or []),
         },
         "schematic_parity": parity or {
@@ -667,6 +672,22 @@ async def inspect_pcb_pad_neighborhood(
         "pad_number": pad_number,
         "pad_primitive_id": pad_primitive_id,
         "radius_mm": radius_mm,
+        "offset": offset,
+        "limit": limit,
+    })
+
+
+async def inspect_pcb_open_connections(
+    sessions: Sessions, binding_id: str, *,
+    net: str | None = None,
+    include_drc_cross_check: bool = True,
+    offset: int = 0, limit: int = 100,
+) -> dict:
+    if sessions.target(binding_id).document_kind not in {"epcb2", "pcb", "PCB"}:
+        raise EdaError("TARGET_MISMATCH", "Bound document is not a PCB")
+    return await sessions.read(binding_id, "inspect_pcb_open_connections", {
+        "net": net,
+        "include_drc_cross_check": include_drc_cross_check,
         "offset": offset,
         "limit": limit,
     })

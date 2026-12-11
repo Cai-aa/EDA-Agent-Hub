@@ -10,12 +10,16 @@ class StrictModel(BaseModel):
 
 
 class EdaError(RuntimeError):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, details: dict[str, Any] | None = None):
         self.code = code
+        self.details = details
         super().__init__(message)
 
     def result(self) -> dict:
-        return {"ok": False, "error": {"code": self.code, "message": str(self)}}
+        out: dict[str, Any] = {"ok": False, "error": {"code": self.code, "message": str(self)}}
+        if isinstance(self.details, dict):
+            out.update(self.details)
+        return out
 
 
 class Target(StrictModel):

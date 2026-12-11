@@ -8,6 +8,7 @@ EXPECTED_TOOLS = {
     "easyeda_detect_environment", "easyeda_get_capabilities", "easyeda_list_sessions", "easyeda_list_documents",
     "easyeda_bind_target", "easyeda_search_docs", "easyeda_get_api_doc", "easyeda_inspect_project",
     "easyeda_inspect_document", "easyeda_inspect_pins", "easyeda_inspect_pcb_pad_neighborhood",
+    "easyeda_inspect_pcb_open_connections", "easyeda_get_pcb_routing_history",
     "easyeda_search_library", "easyeda_inspect_library_device",
     "easyeda_query_schematic_nets", "easyeda_check_design", "easyeda_compare_designs", "easyeda_review_design",
     "easyeda_preview_change", "easyeda_apply_change", "easyeda_save_and_verify",

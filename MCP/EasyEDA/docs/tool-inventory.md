@@ -1,6 +1,6 @@
-# Tool inventory — 0.1.0 / V1 controlled subset
+# Tool inventory — 0.1.0 / controlled subset
 
-21 tools and two resources. Default mode is read_only; registration never proves
+23 tools and two resources. Default mode is read_only; registration never proves
 host capability. Exact measured Windows native profile: 4.1.128.eafc08c8.
 
 | Tool | Contract |
@@ -16,6 +16,8 @@ host capability. Exact measured Windows native profile: 4.1.128.eafc08c8.
 | `easyeda_inspect_document` | Offline entities/opaque provenance, current-page schematic Source components, or live PCB components/pads/layers/outline/copper/parity; bounded pages |
 | `easyeda_inspect_pins` | Exact component; native schematic Source geometry, native PCB component pads + connected copper, or incomplete offline static declarations |
 | `easyeda_inspect_pcb_pad_neighborhood` | Bounded local spatial window around one PCB pad (`radius_mm` default `2.0`, max `20.0`), returning distance-sorted neighbor pads (paginated) and nearby tracks/vias/board-outline summaries |
+| `easyeda_inspect_pcb_open_connections` | Pure read-only unrouted PCB ratline/open-connection diagnostics (`net`, `from_pad`, `to_pad`, `manhattan_mm`, `corridor_foreign_nets`, `requires_via_hint`), combining native `eda.pcb_Document.getRatlines`, geometric MST connectivity, and optional `eda.pcb_Drc.checkDetailed` `No Connection` cross-check |
+| `easyeda_get_pcb_routing_history` | Read-only view of the append-only immutable session routing history (`current_state_id`, `states[]`), active session-tracked copper by net, and protected pre-existing copper counts |
 | `easyeda_search_library` | Native bounded search, records actual device/library references; no place/install |
 | `easyeda_inspect_library_device` | Previously searched device in same session; actual device, symbol geometry, and `placement_eligibility` for single-part schematic placement |
 | `easyeda_query_schematic_nets` | Only official eda.sch_Netlist; page/Unique ID/subpart/pin association, no inferred networks |
@@ -57,6 +59,22 @@ Enabled PCB actions (bound `document_kind="PCB"`):
 {"action":"sync_schematic_to_pcb"}
 ```
 
+```json
+{"action":"route_pcb_net","net":"MCP_TEST","advice":{"allowed_layers":["top","bottom"],"track_width_mm":0.254,"clearance_mm":0.2032,"work_budget":25000},"verify_mode":"refuse","commit":true}
+```
+
+```json
+{"action":"pour_pcb_copper","net":"GND","layer":"bottom","inset_mm":0.5,"fill_method":"solid","preserve_silos":false,"verify_mode":"refuse","commit":true}
+```
+
+```json
+{"action":"rip_pcb_net","net":"MCP_TEST","include_pours":true}
+```
+
+```json
+{"action":"rollback_routing_state","state_id":"rt-0001"}
+```
+
 PCB coordinates use native **`mil`** (`1 mil = 0.0254 mm` exact `Decimal`; `"mm"`
 input is converted via exact `Decimal` and both representations are reported).
 `move_pcb_component` refuses locked components, refuses components with connected
@@ -67,6 +85,23 @@ and verifies predicted pad coordinates/layers plus whole-project `.epcb2` atoms.
 `eda.pcb_Document.importChanges(schematicUuid, true)`, preserves matched component
 poses and copper/outline primitives, and verifies full post-sync parity plus fresh
 `.epcb2` `COMPONENT`/`ATTR`/`PAD_NET` and imported library scopes.
+`route_pcb_net` plans a deterministic bounded-budget (`work_budget`) 2-layer
+orthogonal/45° A* route honoring closed board-outline margin, via-in-pad guard,
+foreign obstacles, and strong-typed `advice` (`preferred_layer`, `allowed_layers`,
+`avoid_regions`, `via_cost`, `track_width_mm`, `clearance_mm`, `via_diameter_mm`,
+`via_hole_mm`, `board_margin_mm`, `grid_step_mm`, `allow_45_degree`, `work_budget`).
+Planning failures return `ROUTING_STUCK` with a structured `stuck_report`
+(`reason_code`, `blocker_nets`, `blocker_objects`, `congested_region_mm`,
+`constraints`, `suggested_next_steps`). Under default `verify_mode="refuse"`,
+apply runs native `eda.pcb_Drc.checkDetailed` baseline Delta and immediately rolls
+back created copper if any new violation appears (`DRC_REFUSED` + `stuck_report`).
+`commit=false` executes a live dry-run DRC check and unconditionally rolls back.
+`pour_pcb_copper` creates and headlessly rebuilds (`rebuildCopperRegionsByLayer`)
+a Top/Bottom copper pour inside the inset board outline or explicit `polygon_mm`
+with the same DRC Delta refuse/rollback and `commit=false` dry-run semantics.
+`rip_pcb_net` and `rollback_routing_state` operate strictly on session-tracked
+copper in the append-only immutable `RoutingHistory` (`rt-0000`..`rt-NNNN`) and
+never delete or modify pre-existing or locked board copper.
 
 Coordinates are native **0.01 inch** (`yAxisDirection="up"`). Move requires real
 nonempty pin membership and does not reroute connected pins. `place_component`
@@ -100,7 +135,7 @@ Actual vendor MCP advertises lceda-pro.help/discover/call, not our domain names.
 The parent privately translates fixed operation templates; none of those generic
 upstream commands, `code`, `code_file`, arbitrary method/path or argv is an agent
 parameter. Runtime build, descriptor shapes and target are checked. Native panel
-engineering reads and PCB copper routing/pour remain unsupported.
+engineering reads and vendor black-box autorouting (`submit_routing_job`) remain unsupported.
 
 Resources:
 

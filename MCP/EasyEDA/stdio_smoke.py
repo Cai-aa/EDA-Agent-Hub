@@ -47,7 +47,7 @@ async def smoke() -> None:
                 await client.initialize()
                 tools = await client.list_tools()
                 resources = await client.list_resources()
-                assert len(tools.tools) == 21
+                assert len(tools.tools) == 23
                 assert {str(item.uri) for item in resources.resources} == {"easyeda://capabilities", "easyeda://agent-instructions"}
                 for uri in ("easyeda://capabilities", "easyeda://agent-instructions"):
                     resource = await client.read_resource(uri)
@@ -87,8 +87,16 @@ async def smoke() -> None:
                 assert fab_val["error"]["code"] == "UNSUPPORTED_CAPABILITY"
                 fab_bad_bool = await client.call_tool("easyeda_build_fabrication_package", {**bound, "include_step": "true"})
                 assert fab_bad_bool.is_error
+                open_conn_sch = await client.call_tool("easyeda_inspect_pcb_open_connections", bound)
+                open_val = open_conn_sch.structured_content or json.loads(open_conn_sch.content[0].text)
+                assert open_val["error"]["code"] == "TARGET_MISMATCH"
+                hist_sch = await client.call_tool("easyeda_get_pcb_routing_history", bound)
+                hist_val = hist_sch.structured_content or json.loads(hist_sch.content[0].text)
+                assert hist_val["error"]["code"] == "TARGET_MISMATCH"
+                open_bad_bool = await client.call_tool("easyeda_inspect_pcb_open_connections", {**bound, "include_drc_cross_check": "true"})
+                assert open_bad_bool.is_error
         assert manifest(fixture, options) == baseline
-        print("stdio_ok=true tools=21 resources=2 offline_read_only=true source_unchanged=true writes_denied=true strict_confirm=true")
+        print("stdio_ok=true tools=23 resources=2 offline_read_only=true source_unchanged=true writes_denied=true strict_confirm=true")
 
 
 if __name__ == "__main__":
