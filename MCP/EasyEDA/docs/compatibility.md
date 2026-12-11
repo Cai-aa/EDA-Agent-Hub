@@ -1,0 +1,149 @@
+# Compatibility evidence — measured native 4.1.128
+
+## Local build (Windows, 2026-12-10 UTC)
+
+- Executable: `G:\Program Files\lceda-pro\lceda-pro.exe` (also on PATH).
+- Passive PE version: **4.1.128**; CLI/MCP runtime: **4.1.128.eafc08c8**.
+- SHA-256: `2093e35d77eab5b10e05f507fc5822de8893c30f8457a22c81793afbf068a3e5`.
+- Identity is an official-name candidate, **not cryptographic publisher attestation**.
+- [probe-local.json](probe-local.json) separates the help-only run from explicit
+  native/live validation. No capability is enabled from cached reports.
+- User-origin session was enumerated only. All engineering operations used new
+  hidden sessions under `TEMP/easyeda-mcp-live-test-*`; no user project was opened,
+  inspected, edited or closed. Owned sessions were destroyed and scratch removed.
+
+## Actual protocol, not the old fake contract
+
+Progressive read-only introspection used `--help` → `--search sch_Netlist` →
+`doc api/format --help` → targeted classes/methods and `--mcp --help`.
+No full doc corpus was fetched. The actual flags are:
+
+```text
+lceda-pro doc api --class-name SCH_Netlist --method-name getNetlist
+lceda-pro doc format --class-name TDocHead
+lceda-pro --mcp stdio
+```
+
+`doc/` in top-level help and `--class-name`/`--method-name` differ from the MVP's
+hypothetical positional-symbol profile. Public `eda.sch_Netlist.getNetlist` is
+safely normalized to the targeted class/method flags.
+
+CLI execution envelope:
+
+```json
+{"ok":true,"value":{"example":"business value"},"logs":[],"durationMs":12}
+```
+
+Native MCP negotiates `2025-06-18`, serverInfo `JLCEDA Pro`, version
+`4.1.128.eafc08c8`, and advertises **only**:
+
+| Upstream tool | Actual input properties | Required |
+|---|---|---|
+| `lceda-pro.help` | `path: string` | none |
+| `lceda-pro.discover` | `query: string`, `limit: number` | query |
+| `lceda-pro.call` | `path: string`, `input: object` (additionalProperties=true) | path |
+
+No readOnly/destructive annotations are supplied. The transport checks this exact
+schema/identity/build and internally translates only package-owned operations.
+**These three generic tools, arbitrary command paths and source snippets are not
+exposed to agents.** The old fake list_sessions-style descriptors are no longer
+accepted. Windows emits an initial blank/CR line; only bounded whitespace is
+skipped, not arbitrary non-JSON banners.
+
+MCP tools/call returns one text content JSON object:
+
+```json
+{"ok":true,"path":"invoke","data":{"example":"business value"}}
+```
+
+It is **not** the CLI `{ok,value}` envelope. Source methods may additionally return
+`{ok:true,value:T}` inside `data`; each known business result is checked separately.
+A design property named `error`, `ok` or a command-looking net name is only data,
+not recursively interpreted as protocol status or code.
+
+## Real async / wait contract
+
+`SCH_SourcePrimitiveComponent.get/update/add`, `SCH_SourcePin.getGeometry` and
+`SCH_SourcePrimitiveWire.add` use explicit `{projectId,schematicName,pageName}`;
+Source has no implicit current page. The adapter still verifies the current
+project/page immediately inside each invocation and never activates a page to
+make a mismatched binding work.
+
+A successful Source update only means it entered the asynchronous persistence
+chain. There is no invented task polling method:
+
+1. Explicit `eda.sch_Document.save()` must return true.
+2. `eda.sch_SourceDocument.waitForPersistReady({projectId,timeoutMs})`.
+3. `getPersistState({projectId})` must establish local `isFolder=true`, empty
+   `pendingDocs` **and** `pendingManifest=false`; cloud `notApplicable` is not local
+   disk verification. The wait result itself may omit pendingManifest.
+4. Independent `eda.sch_Document.waitForAllDocsConsistent({timeoutMs})` must have
+   `ok=true`; `{ok:false,timeout:false}` means unavailable, not successful waiting.
+5. Close the bound tab, reopen exactly its document, waitForDocumentReady, then
+   wait for canvas consistency again and read Source/netlist/files without caches.
+
+`lastPersistAt` alone is not proof: observed values can remain unchanged across
+Source updates. Fresh file/atom and model comparisons are the evidence.
+Invocation timeout explicitly means execution **is not interrupted**; the late
+result is discarded. Write requests enter OUTCOME_UNKNOWN and are never retried.
+
+## Measured matrix
+
+| Capability | 4.1.128 observation / adapter status |
+|---|---|
+| PE/hash, help/search/targeted docs | available, measured |
+| Native MCP initialize/tools/list/call | available, real schemas above |
+| Session/document binding | live-verified, two distinct projects with same page IDs remain isolated |
+| Schematic component Source + pin geometry | live-verified on local folder project |
+| Official `sch_Netlist.getNetlist('JLCEDA')` | live-verified, JSON version 2.0.0; `components` is an object and pin networks live in `pinInfoMap` |
+| Native DRC / review | live-verified; intentional floating-pin warnings remain findings, never passed |
+| Library search / device / symbol geometry | live-verified search/get and symbol geometry; get uses device.association.symbol, not search's top-level symbol; placement pin-to-pad certification incomplete |
+| `set_component_properties` | live-verified preview/apply/save/barriers/reload/fresh atoms/full session reopen |
+| `move_component` | same chain live-verified **only on unconnected single-part schematic components with real pins** |
+| `place_component` / `connect_pins` | native APIs exist and were used for disposable fixture setup; **adapter UNSUPPORTED_CAPABILITY**, full plan/mapping certification not complete |
+| PCB inspection/writes | actual PCB with library footprint captured offline; live PCB domain adapter unsupported |
+| Actual `.eprj3` parsing/diff | header/object subset measured; keyed PAD_NET and LINE semantics, unknowns opaque |
+| Historical positional arrays | retained opaque; no vendor slot table is certified |
+| Cloud persistence, macOS/Linux native hosts | unverified, writes refused |
+| Other V4 builds | CLI diagnostics V4.1.70+ gated; native child refused before launch without exact measured profile |
+| V3 / unknown passive metadata | no help/search/doc/MCP launch |
+| Gateway / Node / routing / manufacturing | deferred V2 / unsupported |
+
+Native write policy baseline remains **fully capability-probed V4.1.118+**, not
+blanket permission for all V4 versions. This deliverable certifies the exact local
+4.1.128 profile only. Unknown descriptors/builds never fall back to GUI or shell.
+
+## Known certification limits
+
+- Placement created engineering-library SYMBOL/FOOTPRINT/DEVICE copies and
+  inherited properties; Source `properties` writes materialize inherited null
+  values and may create new ATTR atoms. V1 property previews disclose that
+  materialization, and verification permits only predicted values on the target.
+- General placement still needs certified library pin-to-pad mapping plus a full
+  allocation/remap plan for those new library and component atoms. General pin
+  wiring additionally needs a certified complete Source LINE/WIRE/NET/ATTR delta
+  and connectivity comparison. Neither is advertised as enabled just because a
+  direct setup API call succeeded.
+- V1 additionally requires direct native up-axis target component/attribute storage
+  and the measured project identity SHA-256 of the canonical folder path. A missing
+  path association, multipart/group propagation or opaque target storage is
+  unsupported before writing. Actual target values/coordinates must be present on
+  fresh disk, not just in Source cache, even when both barriers return success.
+- No native revision-CAS/transaction exists in this profile. Server-local locks,
+  full preflight file/live revisions and in-invocation target/snapshot checks
+  protect against ordinary drift, not a malicious or concurrent same-user editor
+  racing the final check. Quiesce external writers; undo is not a transaction.
+- Outcome/persistence fences are process-local; restarting is not a recovery
+  mechanism. No automatic retry/reconnect or cross-transport fallback exists.
+- Cold `open` returns a session before a project is ready. Live test setup polls
+  the documented readiness read with a deadline, not a write retry or GUI action.
+
+## Historical 3.2.186 observation
+
+The prior MVP found JLCEDA 3.2.186 (SHA-256
+`136036811ae7743f5afe2cab9e31027de9844fb213b6ce9b64a26d7d43f90225`).
+An early development `--help` attempt timed out at 15 seconds and was terminated;
+no engineering/save/config command was sent, but absence of all GUI/config side
+effects was not certified. The corrected passive V4.1.70+ gate prevents repeating
+that attempt. This history is retained rather than rewritten as a successful
+no-launch probe of V3.

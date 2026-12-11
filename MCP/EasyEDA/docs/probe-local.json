@@ -1,0 +1,104 @@
+{
+  "observed_at": "2026-12-10T15:17:00.490112+00:00",
+  "scope": "Passive discovery, help/search/targeted doc and --mcp --help only; no MCP server, GUI or project operation",
+  "gateway": "unverified_v2",
+  "native_live": "verified_measured_subset_in_separate_explicit_run",
+  "live_validation": {
+    "recorded_date_utc": "2026-12-10",
+    "scope": "Separate explicitly enabled native integration on disposable fixture copies; not performed by the passive probe",
+    "build": "4.1.128.eafc08c8",
+    "exe_sha256": "2093e35d77eab5b10e05f507fc5822de8893c30f8457a22c81793afbf068a3e5",
+    "mcp_protocol_version": "2025-06-18",
+    "mcp_server_name": "JLCEDA Pro",
+    "mcp_tools": {
+      "lceda-pro.help": {"properties": {"path": "string"}, "required": []},
+      "lceda-pro.discover": {"properties": {"query": "string", "limit": "number"}, "required": ["query"]},
+      "lceda-pro.call": {"properties": {"path": "string", "input": "object(additionalProperties=true)"}, "required": ["path"]}
+    },
+    "cli_envelope": "ok,value,logs,durationMs",
+    "mcp_command_envelope": "ok,path,data",
+    "native_netlist": "live_verified_JLCEDA_2.0.0_components_object_pinInfoMap",
+    "source_async": "live_verified_success_queues_persistence_not_completion",
+    "disk_barrier": "eda.sch_SourceDocument.waitForPersistReady plus getPersistState pendingDocs=[] and pendingManifest=false",
+    "canvas_barrier": "eda.sch_Document.waitForAllDocsConsistent ok=true",
+    "fresh_reload": "live_verified_closeDocument_openDocument_waitForDocumentReady_then_uncached_Source_netlist_and_all_saved_atoms",
+    "set_component_properties": "live_verified_full_chain_and_session_reopen",
+    "move_component": "live_verified_disconnected_components_only_full_chain_and_session_reopen",
+    "place_component": "unsupported_adapter_pin_pad_and_new_library_atom_plan_not_certified_native_setup_API_exists",
+    "connect_pins": "unsupported_adapter_full_wire_atom_plan_not_certified_native_setup_API_exists",
+    "library_search_device_geometry": "live_verified_get_uses_device.association.symbol_not_search_top_level_symbol",
+    "dual_project_binding": "live_verified_distinct_project_ids_even_with_identical_page_ids",
+    "readonly_project_hashes": "unchanged_for_both_projects_across_inspect_pins_nets_DRC_review_Delta_library_reads",
+    "negative_cases": ["missing_confirm", "read_only_mode", "other_project", "page_switch", "real_Source_revision_changed_after_another_confirmed_update"],
+    "fixture_format": "native_header_object_DOCHEAD_tombstone_EOF_variant_LINE_and_keyed_PAD_NET_subset_unknown_positional_records_opaque",
+    "live_command": "$env:EASYEDA_MCP_LIVE_TEST='1'; $env:EASYEDA_MCP_MODE='controlled_write'; MCP/EasyEDA/.venv/Scripts/python -m pytest MCP/EasyEDA/tests/test_live_workflow.py -q -s --tb=short",
+    "live_result": "2 passed in 126.13s including real parent stdio to native stdio to editor/disk",
+    "unit_result": "160 passed, 2 explicit-live-tests skipped",
+    "uncertain_write_policy": "server-wide process-local write fence including queued other-document writes and save/reload; never automatic retry",
+    "fresh_disk_postcondition": "actual target property/coordinate and dependent attribute state required; unchanged stale disk cannot pass even with successful barriers",
+    "local_target_binding": "measured SHA-256 of canonical native folder path must match actual project identity; manifest.uuid is not substituted",
+    "target_storage": "direct native up-axis single-part component/ATTR objects required; multipart or opaque target storage refused before writing",
+    "owned_editor_sessions_alive_after_cleanup": 0,
+    "temporary_projects_removed": true,
+    "remaining_alive_editor_sessions": "one pre-existing user-origin window, untouched",
+    "authorization": "Recorded evidence only; never cached permission to execute operations"
+  },
+  "status": "detected",
+  "installations": [
+    {
+      "exe": "G:\\Program Files\\lceda-pro\\lceda-pro.exe",
+      "product": "JLCEDA Pro",
+      "build": "4.1.128",
+      "exe_sha256": "2093e35d77eab5b10e05f507fc5822de8893c30f8457a22c81793afbf068a3e5",
+      "identity": "official_name_candidate_not_signature_attestation"
+    }
+  ],
+  "platform": "Windows",
+  "mode": "read_only",
+  "note": "Passive discovery only; filenames are not cryptographic publisher verification",
+  "probe": {
+    "exe": "G:\\Program Files\\lceda-pro\\lceda-pro.exe",
+    "product": "JLCEDA Pro",
+    "build": "4.1.128.eafc08c8",
+    "exe_sha256": "2093e35d77eab5b10e05f507fc5822de8893c30f8457a22c81793afbf068a3e5",
+    "identity": "official_name_candidate_not_signature_attestation",
+    "status": "probed",
+    "cache_partition": "6a6e2a2371f1a75dae9e2077243232dc47403696c8956d5901bc93736b9e879a",
+    "stages": {
+      "help": {
+        "status": "available",
+        "sha256": "65ce883b8841bb2921fcdacd25e16d010f25ea3287c37aac6908663a8dd652ee"
+      },
+      "search": {
+        "status": "available",
+        "sha256": "1efd21edfbab46228d7e684d125f4acad93b1a3ab79055bec909ead6345f7434",
+        "excerpt": "\r\nMatches:\n  doc.api                  Query the eda namespace (static editor API) progressively (surface / class / method), or find them by keyword with --search\n  format.validate          Validate a complete eprj3 source text file (any extension, e.g. .esch2/.epcb2/.epan2) after generating or editing it: structure, JSON, document headers, required fields, cross-atom references and grouping; run this before opening/saving so write-time defects surface with line/field/hint\n  mode.switch              Switch the run mode between offline and half-offline (takes effect immediately: no restart, no window reload, and in-flight invocations keep running; the new mode is persisted to config.json and kept after restart). The switch is global: every open window changes at once (per-window switching is not supported). Online mode cannot be switched (neither as target nor while it is the current mode)\n  doc.external             Query the external namespace (extension-injected API; requires a session) progressively (group / interface)\n  doc.format               Query the format namespace (design format reference) progressively (surface / type), or find types by keyword with --search\n  session.lis"
+      },
+      "doc_api": {
+        "status": "available",
+        "sha256": "bc3ec63f271a8bf9fca7ded920b6dffbc695fb9076052ff64ab4c6ed4d731e25",
+        "excerpt": "\r\n{\"ok\":true,\"value\":{\"title\":\"原理图 & 符号 / 网表类\",\"remarks\":\"获取、更新网表\",\"visibility\":\"public\",\"methods\":[{\"name\":\"getNetlist\",\"comment\":\"获取网表\",\"visibility\":\"public\",\"hasRemarks\":true},{\"name\":\"setNetlist\",\"comment\":\"更新网表\",\"visibility\":\"beta\",\"hasRemarks\":true}],\"callPath\":\"sch_Netlist\"},\"logs\":[],\"durationMs\":387}\n"
+      },
+      "doc_format": {
+        "status": "available",
+        "sha256": "dec5e5a164df11d6215b98d19c3078f102d6838f209ae65b33b3c61e50d0205b",
+        "excerpt": "\r\n{\"ok\":true,\"value\":{\"name\":\"TDocHead\",\"comment\":\"文档头 类型\\n\\n⚠️ 它是**每个文档的第一行**：外壳形如 `{\\\"type\\\":\\\"DOCHEAD\\\"}||{...}` 或\\n`{\\\"type\\\":\\\"DOCHEAD\\\",\\\"ticket\\\":N}||{...}`——**没有 `id`**，`ticket` 由写入方决定，\\n保存路径**会写**（`ProConsistencyManager` 里的\\n`JSON.stringify({ type: EHeaderType.DOCHEAD, ticket })`），解析侧也会读。\\n\\n【最终一致性 / 删除语义】这两套规则是**框架级**的、适用全部文档域，不写在本类型上——\\n见 format-skill 产物的 `SKILL.md`「最终一致性」「删除怎么表达」两节。\",\"fields\":[{\"name\":\"docType\",\"type\":\"EHeaderType\",\"comment\":\"文档类型：标识本块数据属于哪种文档（原理图页 / PCB / 符号 / 封装等）\",\"required\":true,\"enumValues\":{\"DOCHEAD\":\"DOCHEAD\",\"EDIT_HEAD\":\"EDIT_HEAD\",\"SCH\":\"SCH\",\"SCH_PAGE\":\"SCH_PAGE\",\"PCB\":\"PCB\",\"PANEL\":\"PANEL\",\"PANEL_LIB\":\"PANEL_LIB\",\"SYMBOL\":\"SYMBOL\",\"FOOTPRINT\":\"FOOTPRINT\",\"DEVICE\":\"DEVICE\",\"BLOB\":\"BLOB\",\"INSTANCE\":\"INSTANCE\",\"CONFIG\":\"CONFIG\",\"BOARD\":\"BOARD\",\"FONT\":\"FONT\",\"VARIANT\":\"VARIANT\",\"COMPONENT_GROUP\":\"COMPONENT_GROUP\",\"COMPONENT_GROUP_DATA\":\"COMPONENT_GROUP_DATA\",\"SIMULATION\":\"SIMULATION\",\"SIM_SCH\":\"SIMULATION_SCH\"},\"writeAs\":\"EHeaderType.DOCHEAD\"},{\"name\":\"uuid\",\"type\":\"string\",\"comment\":\"文档唯一标识，按形态分成几类（**不要按「恒为 16 位十六进制」解析**）：\\n- **普通文档**：16 位小写十六进制，如 `\\\"ae038fff0b42ee51\\\"`\\n- **常量文档**：直接用类型名，如 `FONT` / `CONFIG` / `BLOB`\\n- **宿主内嵌文档**：`<宿主 uuid>_<宿主"
+      },
+      "mcp_help": {
+        "status": "available",
+        "sha256": "845a2740a4b82d715dcdb8ff06431b92dbc1f5d75424bd98b3a4d48b131d3aa1",
+        "excerpt": "\r\nMCP server\n\nStart this CLI as an MCP server over stdio or stateless HTTP.\n\nUsage:\n  lceda-pro --mcp stdio\n  lceda-pro --mcp http [options]\n\nOptions:\n  --host <addr>      Bind address (default: 127.0.0.1)\n  --port <port>      Listen port (default: 3030)\n  --token <token>    Bearer token for auth\n  --cors <origin>    Allowed CORS origin\n\nExamples:\n  # stdio — local clients (Claude Code, Cursor)\n  lceda-pro --mcp stdio\n  # stateless HTTP — remote/browser agents\n  lceda-pro --mcp http --port 3030 --token <token> --cors <origin>\n"
+      }
+    },
+    "mcp_advertised": true,
+    "native_netlist": "unverified",
+    "source_async": "unverified",
+    "save_barrier": "unverified",
+    "canvas_barrier": "unverified",
+    "fresh_reload": "unverified",
+    "targeted_write": "unsupported",
+    "gateway": "unverified_v2",
+    "mcp_launched": false,
+    "note": "Only help/search/doc/--mcp --help executed; no MCP server launched; documentation is not live capability"
+  }
+}

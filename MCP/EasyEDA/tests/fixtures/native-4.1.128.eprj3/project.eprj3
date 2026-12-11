@@ -1,0 +1,82 @@
+{
+  "uuid": "1111111111111111",
+  "name": "mcp-native-fixture",
+  "title": "mcp-native-fixture",
+  "version": "3.0",
+  "boards": [],
+  "profile": {
+    "boards": {
+      "39d7e93002df093c": {
+        "uuid": "39d7e93002df093c",
+        "title": "Board1",
+        "zIndex": 1
+      }
+    },
+    "schematics": {
+      "ce77e7c690dea9b1": {
+        "uuid": "ce77e7c690dea9b1",
+        "name": "Schematic1",
+        "board": "39d7e93002df093c",
+        "source": "",
+        "version": "1796912618930",
+        "updateTime": 1796912618930
+      }
+    },
+    "sheets": {
+      "ddcf83cb7d00c693": {
+        "uuid": "ddcf83cb7d00c693",
+        "title": "P1",
+        "schematic_uuid": "ce77e7c690dea9b1",
+        "zIndex": 1,
+        "source": "",
+        "version": "1796912618930",
+        "updateTime": 1796912618930
+      }
+    },
+    "pcbs": {
+      "98eb3829faceaaa5": {
+        "uuid": "98eb3829faceaaa5",
+        "title": "PCB1",
+        "board": "39d7e93002df093c",
+        "parent_uuid": "",
+        "source": "",
+        "version": "1796912576282",
+        "updateTime": 1796912576282
+      }
+    },
+    "panels": {
+      "75497f210b12b21e": {
+        "uuid": "75497f210b12b21e",
+        "title": "Panel1",
+        "zIndex": null
+      }
+    },
+    "blockSymbols": {},
+    "owner": {},
+    "simSchematics": {},
+    "simulations": {}
+  },
+  "default_sheet": "",
+  "config": {
+    "defaultSheet": "",
+    "settings": {
+      "UNIVERSAL": {
+        "dataType": "UNIVERSAL",
+        "data": {
+          "allowLibRename": true,
+          "defaultNetName": true,
+          "wireMultipleNet": true,
+          "netFlagCrossLayerConnection": true,
+          "netLabelCrossPageConnection": true,
+          "busGenerateNetClass": true,
+          "relevanceDisplayRow": "SINGLE",
+          "relevanceBelongSchPage": "NAME",
+          "relevanceLocation": "ZONE",
+          "multipartCrossLayer": true,
+          "nonElectronicAddIntoBom": false,
+          "nonElectronicUpdatePcb": false
+        }
+      }
+    }
+  }
+}
