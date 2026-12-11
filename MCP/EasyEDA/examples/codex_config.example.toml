@@ -4,6 +4,7 @@ command = "C:/path/to/EDA-Agent-Hub/MCP/EasyEDA/.venv/Scripts/easyeda-agent-mcp.
 
 [mcp_servers.easyeda.env]
 EASYEDA_MCP_WORKSPACE = "C:/path/to/allowed/workspace"
+# EASYEDA_MCP_ARTIFACT_ROOT = "C:/path/to/fabrication-artifacts"
 EASYEDA_MCP_MODE = "read_only"
 EASYEDA_MCP_TRANSPORT = "auto"
 # EASYEDA_MCP_CLI = "C:/Program Files/lceda-pro/lceda-pro.exe"

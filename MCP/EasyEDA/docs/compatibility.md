@@ -120,16 +120,17 @@ digest so pure DRC reads never spuriously trigger revision drift.
 | `move_component` | same chain live-verified **only on unconnected single-part schematic components with real pins** |
 | `place_component` | live-verified preview/apply/save/barriers/reload/fresh atoms/full session reopen **only for single-part electrical components (`symbol.type=2`) backed by in-session library search/readback**, with provenance-bound `DEVICE`/`SYMBOL`/`FOOTPRINT` import verification and measured CCW-rotation + X-mirror pin prediction |
 | `connect_pins` | live-verified preview/apply/save/barriers/reload/fresh atoms/full session reopen **only for same-page single-part real pins** resolved from `SCH_SourcePin.getGeometry`; supports collision-free orthogonal wires and outward net-label stubs via `SCH_SourcePrimitiveWire.add`, verified by official `SCH_Netlist` (`pinInfoMap`) and whole-project atom checks |
-| Native PCB reads & spatial window | live-verified components, real pads (`getAllPinsByPrimitiveId` + `getConnectedPrimitives(false)`), active layers, board outlines (layer 11 polylines), copper lines/arcs/vias, PCB nets, bounded spatial pad neighborhood (`easyeda_inspect_pcb_pad_neighborhood`), and cross-document schematic-to-PCB netlist parity; zero disk hash changes |
+| Native PCB reads & spatial window | live-verified components, real pads (`getAllPinsByPrimitiveId` + `getConnectedPrimitives(false)`), active layers, board outlines (layer 11 polylines; `IPCB_Polygon.discretize()` throws `Not implemented` on 4.1.128 so `getSource()` is used), copper lines/arcs/vias, PCB nets, bounded spatial pad neighborhood (`easyeda_inspect_pcb_pad_neighborhood`), and cross-document schematic-to-PCB netlist parity; zero disk hash changes |
 | `move_pcb_component` | live-verified preview/apply/save/barriers/reload/fresh `.epcb2` atoms/full session reopen for **unlocked, unconnected** PCB components (exact Decimal `mil`/`mm`, CCW rotation, Top↔Bottom flip, closed board-outline containment guard) |
 | `sync_schematic_to_pcb` | live-verified headless popup-free `eda.pcb_Document.importChanges(schematicUuid, true)` gated by fresh disk-hash-verified authoritative `eda.sch_Netlist`, verifying 100% post-sync parity, preserved existing component poses & copper/outlines, and fresh `.epcb2` `COMPONENT`/`ATTR`/`PAD_NET` + imported library scopes |
+| Fabrication package (`easyeda_build_fabrication_package`) | live-verified headless popup-free `eda.pcb_ManufactureData.{getGerberFile,getBomFile,getPickAndPlaceFile,get3DFile}` + `eda.sys_FileSystem.saveFileToFileSystem` to sandboxed `EASYEDA_MCP_ARTIFACT_ROOT` with zero source disk hash changes; independent Python RS-274X Gerber, Excellon drill (PTH/NPTH + via-subset dedup), UTF-16LE TSV BOM & CPL validators, Zip-Slip/Zip-Bomb guards, SHA-256 `manifest.json`, and atomic publish (`verified` vs isolated `diagnostic_only`); `getManufactureData()` (private-deployment only) and ordering/upload APIs remain closed/unsupported |
 | PCB copper routing / pour / panel native reads | unsupported (`UNSUPPORTED_CAPABILITY`) |
 | Actual `.eprj3` parsing/diff | header/object subset measured; keyed PAD_NET and LINE semantics, unknowns opaque |
 | Historical positional arrays | retained opaque; no vendor slot table is certified |
 | Cloud persistence, macOS/Linux native hosts | unverified, writes refused |
 | Other V4 builds | CLI diagnostics V4.1.70+ gated; native child refused before launch without exact measured profile |
 | V3 / unknown passive metadata | no help/search/doc/MCP launch |
-| Gateway / Node / routing / manufacturing | deferred V2 / unsupported |
+| Gateway / Node / automated copper routing | deferred V2 / unsupported |
 
 Native write policy baseline remains **fully capability-probed V4.1.118+**, not
 blanket permission for all V4 versions. This deliverable certifies the exact local
@@ -137,6 +138,11 @@ blanket permission for all V4 versions. This deliverable certifies the exact loc
 
 ## Known certification limits
 
+- Measured on 4.1.128 manufacturing export:
+  - `eda.pcb_ManufactureData.getGerberFile` returns a `File` (`application/zip`) containing RS-274X layers (`Gerber_*.G*`, `mm`, `4:5`, `M02*`), conditional Excellon drill files (`Drill_PTH_Through.DRL`, `Drill_PTH_Through_Via.DRL`, `Drill_NPTH_Through.DRL` with explicit decimal mm coordinates and `M30`, omitted when a board has zero holes of that type), plus informational `PCB下单必读.txt`.
+  - `eda.pcb_ManufactureData.getBomFile(..., 'csv')` and `eda.pcb_ManufactureData.getPickAndPlaceFile(..., 'csv', 'mm')` both emit **UTF-16LE with `FF FE` BOM and TAB (`\t`) delimiter** despite `.csv` naming; BOM excludes `Add into BOM=no` (DNP) parts by default while CPL still lists them (`getState_AddIntoBom()` is read on PCB components to cross-check DNP cleanly).
+  - `eda.pcb_ManufactureData.get3DFile(..., 'step', ...)` works headlessly (optional `include_step=true`). `eda.pcb_ManufactureData.getManufactureData()` throws on non-private builds and is never called; ordering/upload APIs (`place*Order`, `get*OrderUrl`) are strictly closed.
+  - `IPCB_Polygon.discretize()` throws `Not implemented` on real 4.1.128 board outlines; the adapter safely falls back to `poly.getSource()`.
 - `move_pcb_component` uses `eda.pcb_PrimitiveComponent.modify(id, {x, y, rotation, layer})`
   in native `mil` units (with exact `Decimal("0.0254")` `mm` conversion). Measured on 4.1.128:
   JLCEDA's native `modify` API does **not** reject locked components; our MCP layer enforces

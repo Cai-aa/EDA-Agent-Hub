@@ -1,6 +1,6 @@
 ---
 name: easyeda-project-workflow
-description: Evidence-first EasyEDA Pro / JLCEDA Pro diagnostics, authoritative-netlist and SCH/PCB DRC Delta review, saved eprj3 comparison, bounded PCB spatial pad observation, and explicitly confirmed native schematic & PCB layout/sync workflows.
+description: Evidence-first EasyEDA Pro / JLCEDA Pro diagnostics, authoritative-netlist and SCH/PCB DRC Delta review, saved eprj3 comparison, bounded PCB spatial pad observation, explicitly confirmed native schematic & PCB layout/sync, and verified local fabrication package export.
 ---
 
 # Evidence-first EasyEDA workflow
@@ -28,10 +28,14 @@ single-part `place_component`, same-page real-pin `connect_pins`) and two PCB
 actions (unlocked/unconnected `move_pcb_component` with move/rotate/Top↔Bottom
 flip, and headless `sync_schematic_to_pcb` via `pcb_Document.importChanges`).
 Connected moves, locked PCB moves, cross-page/multi-part wiring, multi-part
-placement, PCB copper routing/pour, panel native reads, and generic save/reload
-remain closed. Do not bypass any gate with arbitrary JS, GUI automation, shell
-or another tool. Timeout is OUTCOME_UNKNOWN: never retry or restart merely to
-bypass the fence.
+placement, PCB copper routing/pour, panel native reads, automated ordering/upload,
+and generic save/reload remain closed. Local fabrication package export
+(`easyeda_build_fabrication_package`, `effect="artifact_write"`) is supported in
+`read_only` mode into sandboxed `EASYEDA_MCP_ARTIFACT_ROOT` with independent
+Gerber/drill/BOM/CPL validation and a SHA-256 manifest, never mutating the source
+project. Do not bypass any gate with arbitrary JS, GUI automation, shell or
+another tool. Timeout is OUTCOME_UNKNOWN: never retry or restart merely to bypass
+the fence.
 
 ## Read only the relevant reference
 

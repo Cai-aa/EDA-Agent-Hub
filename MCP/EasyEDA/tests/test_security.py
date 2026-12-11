@@ -40,11 +40,16 @@ def test_links_rejected(tmp_path):
 
 
 @pytest.mark.parametrize("name", [name for name, operation in OPERATIONS.items()
-                                  if operation.effect not in {Effect.READ, Effect.BIND}])
+                                  if operation.effect not in {Effect.READ, Effect.BIND, Effect.ARTIFACT_WRITE}])
 def test_every_mutating_effect_refused_even_with_confirmation(name):
     with pytest.raises(EdaError) as error:
         guard(name, confirm=True)
     assert error.value.code == "READ_ONLY_MODE"
+
+
+def test_artifact_write_effect_is_distinct_from_design_mutation():
+    op = guard("build_fabrication_package", mode="read_only")
+    assert op.effect is Effect.ARTIFACT_WRITE
 
 
 def test_persistence_closed():

@@ -11,7 +11,7 @@ Delivered:
 
 - Actual CLI doc flags, CLI vs MCP envelopes, native --mcp stdio handshake and
   three generic upstream descriptors calibrated; only fixed internal templates
-  translate to the 20 typed downstream tools. No agent JS/eval/shell forwarding.
+  translate to the 21 typed downstream tools. No agent JS/eval/shell forwarding.
 - Exact build/profile and legacy/unknown fail-closed gates; explicit native opt-in.
 - Real schematic Source objects/pins, library search/device association/geometry,
   official JLCEDA netlist pinInfoMap, detailed schematic DRC, **native PCB reads**
@@ -46,13 +46,32 @@ Delivered:
   protection, a server-wide uncertain-outcome fence, consumed previews, explicit
   save/disk+readiness barriers/protected tab reload/uncached model and whole-
   project atom verification, plus full editor-session close/reopen verification.
+- **Fabrication package export & independent verification closed loop**
+  (`easyeda_build_fabrication_package`, `effect="artifact_write"`):
+  - Runs in `read_only` or `controlled_write` mode against a bound native 4.1.128
+    PCB without mutating the source project (full-project SHA-256 disk manifest
+    verified identical before and after export).
+  - Enforces sandboxed output strictly inside `EASYEDA_MCP_ARTIFACT_ROOT` (or a
+    safe workspace artifact subdir; never overlapping the source project), checks
+    `getPersistState` quiescence + live-vs-disk `.epcb2` sync (`UNSAVED_CHANGES`),
+    and gates `verified` publishing on clean native PCB DRC (`status="passed"`,
+    `complete=true`) + matched schematic-to-PCB parity (with strictly isolated
+    `diagnostic_only` fallback via `allow_diagnostic_on_check_failure=true`).
+  - Exports real Gerber/Excellon drill zip (`getGerberFile`), UTF-16LE TSV BOM
+    (`getBomFile`), UTF-16LE TSV Pick-and-Place CPL (`getPickAndPlaceFile`), and
+    optional 3D STEP (`get3DFile`) via `sys_FileSystem.saveFileToFileSystem` into
+    a private staging directory; extracts with Zip-Slip & Zip-Bomb limits; runs
+    independent Python RS-274X Gerber, Excellon drill, BOM, and CPL validators;
+    writes per-file SHA-256 `manifest.json` (with non-DFM/non-sign-off
+    disclaimer); and atomically publishes via `os.replace`.
 - Parent MCP lifespan closes its private upstream child. Live setup explicitly
   destroys every owned editor session and deletes its disposable project folders.
 
 **Do not claim connected-component movement (schematic or PCB with attached copper),
 locked PCB movement, cross-page/multi-part wiring, multi-part placement, PCB copper
-routing/pour, PCB pin-to-pad remapping, native panel engineering reads, full vendor
-format semantics, cross-platform live certification or production/manufacturing sign-off.**
+routing/pour, PCB pin-to-pad remapping, native panel engineering reads/writes,
+automated ordering/upload, full vendor format semantics, cross-platform live
+certification or manufacturer DFM/human engineering sign-off.**
 
 ## Commands and observed results
 
@@ -62,10 +81,10 @@ CPython **3.13.2**, MCP **2.3.0**, Pydantic **2.14.4**, pytest **9.2.0**.
 
 ```powershell
 MCP/EasyEDA/.venv/Scripts/python -m pytest MCP/EasyEDA/tests -q --tb=short
-# 245 passed, 3 skipped (all three live tests require explicit opt-in)
+# 269 passed, 4 skipped (all four live tests require explicit opt-in)
 
 MCP/EasyEDA/.venv/Scripts/python MCP/EasyEDA/stdio_smoke.py
-# stdio_ok=true tools=20 resources=2 offline_read_only=true
+# stdio_ok=true tools=21 resources=2 offline_read_only=true
 # source_unchanged=true writes_denied=true strict_confirm=true
 
 MCP/EasyEDA/.venv/Scripts/python -m compileall -q MCP/EasyEDA/src
@@ -79,13 +98,13 @@ MCP/EasyEDA/.venv/Scripts/python MCP/EasyEDA/probe_environment.py
 uv build --project MCP/EasyEDA --out-dir MCP/EasyEDA/dist
 # sdist + py3-none-any wheel built successfully (ignored output)
 
-# Explicit real editor integration, including actual OUTER stdio MCP (SCH + PCB + Sync):
+# Explicit real editor integration, including actual OUTER stdio MCP (SCH + PCB + Sync + Fabrication):
 $env:EASYEDA_MCP_LIVE_TEST='1'
 $env:EASYEDA_MCP_MODE='controlled_write'
 MCP/EasyEDA/.venv/Scripts/python -m pytest MCP/EasyEDA/tests/test_live_workflow.py -q -s --tb=short
 Remove-Item Env:EASYEDA_MCP_LIVE_TEST
 Remove-Item Env:EASYEDA_MCP_MODE
-# 3 passed in 361.13s (full three-test run; see log below)
+# 4 passed in 464.45s (full four-test run; see log below)
 
 git diff --check
 # clean
@@ -106,7 +125,7 @@ are ignored and excluded. Native fixture lines are pinned to LF in .gitattribute
 
 ## Real live evidence
 
-Observed complete log from the three-test run:
+Observed complete log from the four-test run:
 
 ```text
 LIVE readonly_hashes_unchanged=true dual_project_binding_isolated=true official_netlist_review=true
@@ -124,7 +143,11 @@ LIVE_PCB sync_schematic_to_pcb_verified=true drc_delta_netlist_error_resolved=tr
 LIVE_PCB rejected_locked_and_connected=true move_pcb_component_verified=true
 LIVE_PCB full_session_close_reopen_verified=true
 LIVE_PCB owned_sessions_destroyed=true temporary_project_removed=true
-3 passed in 361.13s
+LIVE_FAB blocked_on_drc=true diagnostic_isolated=true source_unchanged_before_clean=true
+LIVE_FAB verified_package_with_step=true gerber_drill_bom_cpl_validated=true manifest_sha256_verified=true source_unchanged=true
+LIVE_FAB_STDIO outer_stdio_verified_package=true sandbox_escape_blocked=true source_unchanged=true
+LIVE_FAB owned_sessions_destroyed=true temporary_project_removed=true
+4 passed in 464.45s
 ```
 
 Test 1 runs the registered tool wrappers against real native child MCP on two
@@ -169,6 +192,19 @@ via `pcb_Drc.checkDetailed`, `review_design` with schematic-to-PCB parity),
 locked-component and connected-copper-track safety rejections on `R1`/`R2`,
 `read_only`/page-switch rejections, `move_pcb_component` on `R3` (`30.0, 20.0 mm`,
 `90°`, `bottom`), and full editor-session close/reopen verification.
+
+Test 4 verifies the full real-host fabrication package closed loop on 4.1.128:
+blocking `verified` release when native PCB DRC / parity fail (with zero staging
+residue and zero source hash drift), strictly isolated `diagnostic_only` output
+(`unsynced_pkg__diagnostic_only`, `fabrication_ready=false`), preparing a clean
+0-DRC PCB (50.8×40.64 mm closed outline, Top+Bottom components, routed `MCP_TEST`
+track + PTH via + NPTH mounting hole), exporting Gerber + PTH/NPTH Excellon drill
++ BOM + CPL + optional 3D STEP in `read_only` mode (`effect="artifact_write"`),
+independently validating every exported artifact in Python, confirming 100% file
+existence and SHA-256 digest matches in `manifest.json`, verifying zero source
+project hash drift before/after export, and repeating the verified fabrication
+package + sandbox `PATH_ESCAPE` rejection through a real outer Python `stdio`
+MCP `ClientSession`.
 
 Test setup only uses exact paths under newly created
 `TEMP/easyeda-mcp-live-test-*` directories. Native open returns a session before
@@ -269,9 +305,11 @@ incomplete/authoritative=false.
      auto-generated `$...` nets (measured on 4.1.128 to risk `SHOWDANDLING` and
      non-merge when adding a second unnamed wire), and general maze autorouting
      around dense obstacles remain `UNSUPPORTED_CAPABILITY`.
-2. Move is restricted to unconnected, single-part electrical components with real
-   pin membership. Multipart/group propagation, connected rerouting, and all
-   native PCB/panel engineering reads/writes remain unsupported.
+2. Component moves are restricted to unconnected, single-part schematic
+   components (with real pin membership) and unlocked, unconnected PCB
+   components (`move_pcb_component`). Multipart/group propagation, connected
+   rerouting, PCB copper routing/pour, and native panel engineering reads/writes
+   remain unsupported (`UNSUPPORTED_CAPABILITY`).
 3. The vendor has no revision-CAS transaction. Server locks, preflight file/live
    revisions and same-invocation target checks cannot prevent a hostile/concurrent
    same-user writer racing the final check. Quiesce other writers; undo is not a
@@ -280,9 +318,11 @@ incomplete/authoritative=false.
 4. Only the exact local Windows native profile is certified. Other V4 builds,
    macOS/Linux native hosts, cloud persistence, positional schemas and full format
    semantics require separate probes/tests. Old 3.x and unknown native profiles
-   remain safely closed. Gateway/Node/routing/manufacturing remain V2.
+   remain safely closed. Gateway/Node and automated copper routing remain V2.
+   Local fabrication validation never replaces manufacturer DFM, impedance
+   engineering, supply-chain procurement, or human engineering sign-off.
 5. Historical V3.2.186 help timeout and its safety fix remain in compatibility.md;
    it is not rewritten as a successful native probe.
 
-Only `MCP/EasyEDA` is changed. Local branch: `feat/easyeda-pcb-sync`; no
+Only `MCP/EasyEDA` is changed. Local branch: `feat/easyeda-fabrication`; no
 push, PR, GitHub/API or remote operation is performed.

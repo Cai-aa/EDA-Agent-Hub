@@ -9,7 +9,7 @@
 
 ## 已上线与未覆盖边界
 
-- 20 个工具、2 个资源；精确绑定工程、会话、文档及 connection epoch。
+- 21 个工具、2 个资源；精确绑定工程、会话、文档及 connection epoch。
 - Windows **JLCEDA 4.1.128.eafc08c8** 真机校准：官方 CLI/MCP、原理图 Source 对象与
   引脚几何、`eda.sch_Netlist` 权威网表、原生原理图 DRC、库检索/回读、**原生 PCB 只读**
   （器件/焊盘/图层/板框/铜线过孔摘要、有界局部空间焊盘窗口
@@ -32,8 +32,15 @@
       `eda.pcb_Document.importChanges(schematicUuid, true)`，preview 展示与权威
       `eda.sch_Netlist` 的逐器件/逐焊盘差异，落盘重载后核验 100% 器件与焊盘网络一致、
       已有匹配封装位姿及铜皮/板框零破坏、以及 `.epcb2` 磁盘原子与库副本完整落盘。
+- **制造包导出与独立校验闭环**（`easyeda_build_fabrication_package`，`effect="artifact_write"`）：
+  可在 `read_only` 模式下安全执行且**零改动源工程**（导出前后全工程 SHA-256 哈希严格一致）。
+  仅输出至受沙箱约束的 `EASYEDA_MCP_ARTIFACT_ROOT`（或工作区安全子目录，绝不写入源工程目录），
+  前置校核未保存脏改动与原生 PCB DRC + 原理图-PCB 一致性门禁，无头导出真实 Gerber +
+  Excellon 钻孔归档、UTF-16LE TSV BOM、UTF-16LE TSV 贴片坐标（CPL）及可选 3D STEP，
+  经 Zip-Slip / 压缩炸弹安全解压与独立 Python 解析器逐项校验，最终生成逐文件 SHA-256
+  `manifest.json` 并原子发布（`verified` 与 `diagnostic_only` 严格隔离；绝不自动下单或上传）。
 - **已连网/已连铜皮器件移动、已锁定 PCB 封装移动、跨页连线、多单元器件放置/连线、
-  PCB 走线/覆铜、Gateway 与制造导出** 仍为 `UNSUPPORTED_CAPABILITY`。
+  PCB 走线/覆铜、原生拼板读写、Gateway 与外部自动下单/上传** 仍为 `UNSUPPORTED_CAPABILITY`。
 
 权威连通性唯一来源是 `eda.sch_Netlist`；离线标签与几何不证明连通、NC 或 ERC/DRC 通过。
 Delta 审查区分历史、新增、已解决问题；截断、不可用或范围不匹配时保持 incomplete/unavailable。

@@ -7,6 +7,7 @@ from .models import EdaError
 class Effect(str, Enum):
     READ = "read"
     BIND = "server_binding"
+    ARTIFACT_WRITE = "artifact_write"
     WRITE = "design_write"
     SAVE = "save"
     RELOAD = "reload"
@@ -28,6 +29,7 @@ OPERATIONS = {name: Operation(name, Effect.READ) for name in (
 OPERATIONS["bind_target"] = Operation("bind_target", Effect.BIND)
 OPERATIONS["preview_change"] = Operation("preview_change", Effect.READ)
 OPERATIONS["query_schematic_nets"] = Operation("query_schematic_nets", Effect.READ, "eda.sch_Netlist")
+OPERATIONS["build_fabrication_package"] = Operation("build_fabrication_package", Effect.ARTIFACT_WRITE, "eda.pcb_ManufactureData")
 for name, effect in (("apply_change", Effect.WRITE),
                      ("save", Effect.SAVE), ("save_and_verify", Effect.SAVE),
                      ("reload", Effect.RELOAD), ("submit_routing_job", Effect.SOLVE)):
@@ -38,7 +40,7 @@ def guard(name: str, *, confirm: bool = False, mode: str = "read_only") -> Opera
     operation = OPERATIONS.get(name)
     if operation is None:
         raise EdaError("UNSUPPORTED_CAPABILITY", "Operation is not in the fixed registry")
-    if operation.effect not in {Effect.READ, Effect.BIND}:
+    if operation.effect not in {Effect.READ, Effect.BIND, Effect.ARTIFACT_WRITE}:
         if mode != "controlled_write":
             raise EdaError("READ_ONLY_MODE", "Explicit EASYEDA_MCP_MODE=controlled_write is required")
         if name not in {"apply_change", "save_and_verify"}:

@@ -195,7 +195,7 @@ for(const c of compsRaw){
   name:String(c.getState_Name()??''),uniqueId:String(c.getState_UniqueId()??''),
   footprint:fp?{uuid:fp.uuid,libraryUuid:fp.libraryUuid,name:String(fp.name??'')}:null,
   layer:c.getState_Layer(),x:c.getState_X(),y:c.getState_Y(),rotation:c.getState_Rotation(),
-  locked:Boolean(c.getState_PrimitiveLock()),pins});
+  locked:Boolean(c.getState_PrimitiveLock()),addIntoBom:Boolean(c.getState_AddIntoBom?.()??true),pins});
 }
 components.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
 const allPadsRaw=await eda.pcb_PrimitivePad.getAll();
@@ -231,8 +231,9 @@ vias.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
 const outlinesRaw=await eda.pcb_PrimitivePolyline.getAll(undefined,11);
 const outlines=(Array.isArray(outlinesRaw)?outlinesRaw:[]).map(pl=>{
  const poly=pl.getState_Polygon();
+ let pts=null;try{pts=poly?.discretize?.()??null;}catch(_){pts=null;}
  return {primitiveId:pl.getState_PrimitiveId(),layer:pl.getState_Layer(),width:pl.getState_LineWidth(),
-  source:poly?.getSource?.()??null,points:poly?.discretize?.()??null};
+  source:poly?.getSource?.()??null,points:pts};
 });
 outlines.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
 const netsRaw=await eda.pcb_Net.getAllNets();
@@ -318,6 +319,75 @@ const tab=await eda.dmt_EditorControl.openDocument(a.document_id);
 if(!tab||!(await eda.dmt_EditorControl.waitForDocumentReady(tab,a.timeout_ms))) throw new Error('PERSISTENCE_UNVERIFIED: reload');
 return {saved,persist:state.value,reloaded:true};
 """
+PCB_FABRICATION_PREFLIGHT = PCB_PREAMBLE + """
+const ready=await eda.dmt_EditorControl.waitForDocumentReady(current.tabId,a.timeout_ms??10000);
+if(ready!==true) throw new Error('CANVAS_UNAVAILABLE');
+const persist=await eda.sch_SourceDocument.getPersistState({projectId:a.project_id});
+return {
+ methods:{
+  gerber:typeof eda.pcb_ManufactureData?.getGerberFile,
+  bom:typeof eda.pcb_ManufactureData?.getBomFile,
+  cpl:typeof eda.pcb_ManufactureData?.getPickAndPlaceFile,
+  step:typeof eda.pcb_ManufactureData?.get3DFile,
+  saveToFs:typeof eda.sys_FileSystem?.saveFileToFileSystem,
+  drc:typeof eda.pcb_Drc?.checkDetailed
+ },
+ persist
+};
+"""
+PCB_FABRICATION_EXPORT = PCB_PREAMBLE + """
+const ready=await eda.dmt_EditorControl.waitForDocumentReady(current.tabId,a.timeout_ms??15000);
+if(ready!==true) throw new Error('CANVAS_UNAVAILABLE');
+const persistBefore=await eda.sch_SourceDocument.getPersistState({projectId:a.project_id});
+if(persistBefore?.ok!==true || persistBefore.value?.isFolder!==true || persistBefore.value?.pendingDocs?.length!==0 || persistBefore.value?.pendingManifest!==false)
+ throw new Error('UNSAVED_CHANGES: project has pending disk writes');
+if(typeof eda.pcb_ManufactureData?.getGerberFile!=='function'
+ || typeof eda.pcb_ManufactureData?.getBomFile!=='function'
+ || typeof eda.pcb_ManufactureData?.getPickAndPlaceFile!=='function'
+ || typeof eda.sys_FileSystem?.saveFileToFileSystem!=='function')
+ throw new Error('UNSUPPORTED_CAPABILITY: required native manufacture export APIs are unavailable');
+const gFile=await eda.pcb_ManufactureData.getGerberFile(
+ a.gerber_name,false,'mm',{integerNumber:4,decimalNumber:5},
+ {metallicDrillingInformation:true,nonMetallicDrillingInformation:true,drillTable:false,flyingProbeTestingFile:false}
+);
+if(!gFile) throw new Error('CHECK_ERROR: getGerberFile returned empty');
+const gSaved=await eda.sys_FileSystem.saveFileToFileSystem(a.gerber_path,gFile);
+if(gSaved!==true) throw new Error('CHECK_ERROR: saveFileToFileSystem failed for Gerber');
+const bFile=await eda.pcb_ManufactureData.getBomFile(a.bom_name,'csv');
+if(!bFile) throw new Error('CHECK_ERROR: getBomFile returned empty');
+const bSaved=await eda.sys_FileSystem.saveFileToFileSystem(a.bom_path,bFile);
+if(bSaved!==true) throw new Error('CHECK_ERROR: saveFileToFileSystem failed for BOM');
+const pFile=await eda.pcb_ManufactureData.getPickAndPlaceFile(a.cpl_name,'csv','mm');
+if(!pFile) throw new Error('CHECK_ERROR: getPickAndPlaceFile returned empty');
+const pSaved=await eda.sys_FileSystem.saveFileToFileSystem(a.cpl_path,pFile);
+if(pSaved!==true) throw new Error('CHECK_ERROR: saveFileToFileSystem failed for CPL');
+let stepMeta=null;
+if(a.include_step===true){
+ if(typeof eda.pcb_ManufactureData?.get3DFile!=='function')
+  throw new Error('UNSUPPORTED_CAPABILITY: get3DFile API is unavailable');
+ const sFile=await eda.pcb_ManufactureData.get3DFile(a.step_name,'step',['Component Model'],'Outfit',true);
+ if(!sFile) throw new Error('CHECK_ERROR: get3DFile returned empty');
+ const sSaved=await eda.sys_FileSystem.saveFileToFileSystem(a.step_path,sFile);
+ if(sSaved!==true) throw new Error('CHECK_ERROR: saveFileToFileSystem failed for STEP');
+ stepMeta={name:String(sFile.name??''),type:String(sFile.type??''),size:Number(sFile.size??0),saved:true};
+}
+const finalFocus=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if(finalFocus?.uuid!==a.document_id||finalFocus?.parentProjectUuid!==a.project_id||finalFocus?.documentType!==3)
+ throw new Error('TARGET_MISMATCH: focus changed during fabrication export');
+const persistAfter=await eda.sch_SourceDocument.getPersistState({projectId:a.project_id});
+if(persistAfter?.ok!==true || persistAfter.value?.isFolder!==true || persistAfter.value?.pendingDocs?.length!==0 || persistAfter.value?.pendingManifest!==false)
+ throw new Error('UNSAVED_CHANGES: pending disk writes appeared during fabrication export');
+return {
+ ok:true,
+ value:{
+  gerber:{name:String(gFile.name??''),type:String(gFile.type??''),size:Number(gFile.size??0),saved:true},
+  bom:{name:String(bFile.name??''),type:String(bFile.type??''),size:Number(bFile.size??0),saved:true},
+  cpl:{name:String(pFile.name??''),type:String(pFile.type??''),size:Number(pFile.size??0),saved:true},
+  step:stepMeta,
+  persist:persistAfter.value
+ }
+};
+"""
 
 
 def audited_descriptors(items: list[dict]) -> bool:
@@ -361,6 +431,10 @@ def envelope(value):
                 raise EdaError("STALE_PREVIEW", "Preview expired before native write dispatch")
             if marker == "SOURCE_CHANGED":
                 raise EdaError("SOURCE_CHANGED", "Native snapshot changed immediately before write")
+            if marker == "UNSAVED_CHANGES":
+                raise EdaError("UNSAVED_CHANGES", message)
+            if marker == "UNSUPPORTED_CAPABILITY":
+                raise EdaError("UNSUPPORTED_CAPABILITY", message)
             if marker == "PERSISTENCE_UNVERIFIED":
                 raise EdaError("PERSISTENCE_UNVERIFIED", "Native save/Barrier/reload did not complete")
             if marker == "TARGET_MISMATCH":
