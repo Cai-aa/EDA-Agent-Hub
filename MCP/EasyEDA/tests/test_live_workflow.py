@@ -423,7 +423,67 @@ def test_live_outer_stdio_native_writes_and_reopen():
                 reopened_map = {(e["component"], e["pin"]): e["net"] for e in reopened_nets["endpoints"]}
                 assert reopened_map[(MOVABLE, "2")] == "STDIO_NET"
                 assert reopened_map[(placed_id, "1")] == "STDIO_NET"
-        print("LIVE_STDIO native_netlist_review=true four_confirmed_actions_persisted=true full_session_reopen=true")
+
+                # Now switch to PCB and run full outer-stdio PCB read -> sync_schematic_to_pcb -> move_pcb_component -> reopen!
+                cli("invoke", "--session", sid, "--code", OPEN_PAGE, "--args", json.dumps({"page": PCB}))
+                pcb_binding = await call("easyeda_bind_target", session_id=sid, document_id=PCB)
+                pcb_bound = {"binding_id": pcb_binding["binding_id"]}
+                pcb_doc_before = await call("easyeda_inspect_document", **pcb_bound)
+                assert "snapshot" not in pcb_doc_before
+                assert pcb_doc_before["schematic_parity"]["status"] == "mismatch"
+                pcb_review_before = await call("easyeda_review_design", **pcb_bound)
+                assert pcb_review_before["parity"]["status"] == "mismatch"
+
+                # Sync schematic -> PCB over outer stdio MCP
+                sync_prev = await call("easyeda_preview_change", **pcb_bound, operation={"action": "sync_schematic_to_pcb"})
+                sync_req = {**pcb_bound, **{k: sync_prev[k] for k in ("preview_id", "target_digest", "base_revision")}, "confirm": True}
+                sync_app = await call("easyeda_apply_change", **sync_req)
+                assert sync_app["persistence_status"] == "unverified"
+                sync_saved = await call("easyeda_save_and_verify", **sync_req)
+                assert sync_saved["persistence_status"] == "verified"
+                assert sync_saved["sync_verified"]["parity_status"] == "matched"
+
+                pcb_doc_synced = await call("easyeda_inspect_document", **pcb_bound)
+                assert pcb_doc_synced["schematic_parity"]["status"] == "matched"
+                r4_pcb = next(c for c in pcb_doc_synced["entities"] if c["designator"] == "R4")
+
+                # Inspect bounded local pad neighborhood around R4.1
+                r4_hood = await call("easyeda_inspect_pcb_pad_neighborhood", **pcb_bound,
+                                     component_id=r4_pcb["primitiveId"], pad_number="1", radius_mm=5.0)
+                assert r4_hood["target_pad"]["net"] == "STDIO_NET"
+                assert r4_hood["pagination"]["total"] >= 1
+
+                # Move & rotate R4 on PCB using mm units over outer stdio MCP
+                pcb_move_prev = await call("easyeda_preview_change", **pcb_bound, operation={
+                    "action": "move_pcb_component",
+                    "component_id": r4_pcb["primitiveId"],
+                    "x": 25.4,
+                    "y": 25.4,
+                    "unit": "mm",
+                    "rotation": 90,
+                    "layer": "bottom",
+                })
+                pcb_move_req = {**pcb_bound, **{k: pcb_move_prev[k] for k in ("preview_id", "target_digest", "base_revision")}, "confirm": True}
+                pcb_move_app = await call("easyeda_apply_change", **pcb_move_req)
+                assert pcb_move_app["persistence_status"] == "unverified"
+                pcb_move_saved = await call("easyeda_save_and_verify", **pcb_move_req)
+                assert pcb_move_saved["persistence_status"] == "verified"
+                assert pcb_move_saved["moved_pcb_component"]["layer"] == 2
+
+                # Full editor session close & reopen to verify PCB sync + move persisted on disk
+                cli("session", "close", "--session", sid, "--destroy", "true")
+                sid = cli("open", "--path", str(project), "--headless", "true")["sessionId"]
+                focus(sid)
+                cli("invoke", "--session", sid, "--code", OPEN_PAGE, "--args", json.dumps({"page": PCB}))
+                await call("easyeda_list_sessions", transport="native")
+                pcb_rebind = await call("easyeda_bind_target", session_id=sid, document_id=PCB)
+                pcb_reopened = await call("easyeda_inspect_document", binding_id=pcb_rebind["binding_id"])
+                r4_reopened = next(c for c in pcb_reopened["entities"] if c["designator"] == "R4")
+                assert abs(r4_reopened["x"] - 1000.0) < 0.05 and abs(r4_reopened["y"] - 1000.0) < 0.05
+                assert r4_reopened["rotation"] == 90 and r4_reopened["layer"] == 2
+                r4_reopened_pins = await call("easyeda_inspect_pins", binding_id=pcb_rebind["binding_id"], component_id="R4")
+                assert next(p for p in r4_reopened_pins["pins"] if p["padNumber"] == "1")["net"] == "STDIO_NET"
+        print("LIVE_STDIO native_netlist_review=true six_confirmed_actions_persisted=true pcb_sync_and_move_reopen=true")
     with tempfile.TemporaryDirectory(prefix="easyeda-mcp-live-test-") as directory:
         root = Path(directory)
         project = root / "stdio.eprj3"
@@ -436,3 +496,179 @@ def test_live_outer_stdio_native_writes_and_reopen():
                     cli("session", "close", "--session", item["sessionId"], "--destroy", "true")
     assert not root.exists()
     print("LIVE_STDIO owned_sessions_destroyed=true temporary_project_removed=true")
+
+
+def test_live_pcb_readonly_drc_delta_move_guards_and_sync(monkeypatch):
+    """Real 4.1.128 PCB read-only hash-invariance, spatial window, DRC Delta, locked/connected guards, move & sync."""
+    import subprocess
+    import time
+    if os.getenv("EASYEDA_MCP_MODE") != "controlled_write":
+        pytest.fail("Live write test additionally requires EASYEDA_MCP_MODE=controlled_write")
+    owned = set()
+    exe = select_installation(Settings())["exe"]
+
+    def cli(*args):
+        process = subprocess.run([exe, *args], shell=False, capture_output=True, timeout=90)
+        assert len(process.stdout) < 512_000
+        result = json.loads(process.stdout)
+        assert result.get("ok") is True, result
+        return result["value"]
+
+    def open_project(path):
+        result = cli("open", "--path", str(path), "--headless", "true")
+        owned.add(result["sessionId"])
+        return result["sessionId"]
+
+    def focus(sid, doc_id):
+        deadline = time.monotonic() + 45
+        while cli("invoke", "--session", sid, "--code", "return await eda.dmt_Project.getReadyState();") != "ready":
+            assert time.monotonic() < deadline
+            time.sleep(0.25)
+        return cli("invoke", "--session", sid, "--code", OPEN_PAGE, "--args", json.dumps({"page": doc_id}))
+
+    async def scenario(root, project):
+        sid = open_project(project)
+        focus(sid, PAGE)
+        config = Settings(workspace=root, native_mcp=True, timeout=60, mode="controlled_write")
+        s = Sessions(config)
+        manager = ChangeManager(s)
+        monkeypatch.setattr(server, "settings", config)
+        monkeypatch.setattr(server, "sessions", s)
+        monkeypatch.setattr(server, "changes", manager)
+        try:
+            await server.easyeda_list_sessions(transport="native")
+            sch_bind = await server.easyeda_bind_target(session_id=sid, document_id=PAGE)
+            pcb_bind = await server.easyeda_bind_target(session_id=sid, document_id=PCB)
+            bs, bp = sch_bind["binding_id"], pcb_bind["binding_id"]
+
+            # 1. Capture authoritative schematic netlist + verify read-only phase leaves disk hashes untouched
+            before_hashes = manifest(project, config)
+            sch_nets = await server.easyeda_query_schematic_nets(binding_id=bs)
+            assert sch_nets["authoritative"] is True
+
+            # Switch to PCB and run full read-only PCB observation + spatial window + DRC + review
+            focus(sid, PCB)
+            pcb_proj = await server.easyeda_inspect_project(binding_id=bp)
+            assert pcb_proj["complete"] is True and pcb_proj["layer_summary"]["copper_layer_count"] >= 2
+            pcb_doc = await server.easyeda_inspect_document(binding_id=bp)
+            assert pcb_doc["complete"] is True and "snapshot" not in pcb_doc
+            assert pcb_doc["schematic_parity"]["status"] == "mismatch"
+            r1_pins = await server.easyeda_inspect_pins(binding_id=bp, component_id="R1")
+            assert len(r1_pins["pins"]) == 2
+            hood = await server.easyeda_inspect_pcb_pad_neighborhood(
+                binding_id=bp, component_id="R1", pad_number="2", radius_mm=2.0
+            )
+            assert hood["target_pad"]["pad_number"] == "2" and hood["pagination"]["total"] == 1
+            drc_before = await server.easyeda_check_design(binding_id=bp)
+            assert drc_before.get("status") == "findings" and drc_before.get("complete") is True, drc_before
+            review_before = await server.easyeda_review_design(binding_id=bp)
+            assert review_before.get("status") == "findings" and review_before.get("parity", {}).get("status") == "mismatch", review_before
+            assert manifest(project, config) == before_hashes
+            print("LIVE_PCB readonly_hashes_unchanged=true spatial_window=true drc_and_parity=true")
+
+            # 2. Controlled sync_schematic_to_pcb: preview -> confirm=false rejected -> apply(confirm=true) -> save_and_verify
+            sync_prev = await server.easyeda_preview_change(binding_id=bp, operation=ChangeOperation(action="sync_schematic_to_pcb"))
+            assert "preview_id" in sync_prev and manifest(project, config) == before_hashes
+            sync_req = {k: sync_prev[k] for k in ("preview_id", "target_digest", "base_revision")}
+            assert (await server.easyeda_apply_change(binding_id=bp, **sync_req))["error"]["code"] == "CONFIRMATION_REQUIRED"
+            sync_app = await server.easyeda_apply_change(binding_id=bp, **sync_req, confirm=True)
+            assert sync_app["execution_status"] == "executed"
+            sync_saved = await server.easyeda_save_and_verify(binding_id=bp, **sync_req, confirm=True)
+            assert sync_saved["persistence_status"] == "verified"
+            assert sync_saved["sync_verified"]["parity_status"] == "matched"
+            assert sync_saved["sync_verified"]["summary"]["schematic_component_count"] == 3
+
+            # Review Delta after sync: Netlist Error resolved & parity matched!
+            review_after_sync = await server.easyeda_review_design(binding_id=bp, baseline=review_before)
+            assert review_after_sync["parity"]["status"] == "matched"
+            assert review_after_sync["delta"]["status"] == "complete"
+            assert any(
+                item.get("native_check", {}).get("errorType") == "Netlist Error"
+                for item in review_after_sync["delta"]["resolved"]
+            )
+            print("LIVE_PCB sync_schematic_to_pcb_verified=true drc_delta_netlist_error_resolved=true")
+
+            # 3. Controlled move_pcb_component + real locked & connected safety guards!
+            synced_doc = await server.easyeda_inspect_document(binding_id=bp)
+            r1 = next(c for c in synced_doc["entities"] if c["designator"] == "R1")
+            r2 = next(c for c in synced_doc["entities"] if c["designator"] == "R2")
+            r3 = next(c for c in synced_doc["entities"] if c["designator"] == "R3")
+
+            # 3a. Lock R1 and attach a copper track to R2 pad 1 in live editor (to test real native guards!)
+            cli("invoke", "--session", sid, "--code", """
+                const a = __CLI__.args;
+                await eda.pcb_PrimitiveComponent.modify(a.r1, {primitiveLock: true});
+                const r2Pins = await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(a.r2);
+                const p1 = r2Pins.find(p => p.getState_PadNumber() === '1');
+                await eda.pcb_PrimitiveLine.create('MCP_TEST', 1, p1.getState_X(), p1.getState_Y(), p1.getState_X(), p1.getState_Y() - 100, 10, false);
+                const proj = await eda.dmt_Project.getCurrentProjectInfo();
+                await eda.pcb_Document.save();
+                await eda.sch_SourceDocument.waitForPersistReady({projectId: proj.uuid, timeoutMs: 15000});
+                return true;
+            """, "--args", json.dumps({"r1": r1["primitiveId"], "r2": r2["primitiveId"]}))
+
+            locked_deny = await server.easyeda_preview_change(binding_id=bp, operation=ChangeOperation(
+                action="move_pcb_component", component_id=r1["primitiveId"], x=1500, y=1500
+            ))
+            assert locked_deny["error"]["code"] == "UNSUPPORTED_CAPABILITY"
+
+            connected_deny = await server.easyeda_preview_change(binding_id=bp, operation=ChangeOperation(
+                action="move_pcb_component", component_id=r2["primitiveId"], x=1600, y=1600
+            ))
+            assert connected_deny["error"]["code"] == "UNSUPPORTED_CAPABILITY"
+
+            # 3b. Verify page switch and read_only rejections on valid unlocked unconnected R3
+            move_op = ChangeOperation(
+                action="move_pcb_component", component_id=r3["primitiveId"],
+                x=30.0, y=20.0, unit="mm", rotation=90, layer="bottom",
+            )
+            move_prev = await server.easyeda_preview_change(binding_id=bp, operation=move_op)
+            assert "preview_id" in move_prev
+            move_req = {k: move_prev[k] for k in ("preview_id", "target_digest", "base_revision")}
+            monkeypatch.setattr(server, "settings", Settings(workspace=root, mode="read_only"))
+            assert (await server.easyeda_apply_change(binding_id=bp, **move_req, confirm=True))["error"]["code"] == "READ_ONLY_MODE"
+            monkeypatch.setattr(server, "settings", config)
+            focus(sid, PAGE)
+            assert (await server.easyeda_apply_change(binding_id=bp, **move_req, confirm=True))["error"]["code"] == "TARGET_MISMATCH"
+            focus(sid, PCB)
+
+            # 3c. Execute valid R3 move_pcb_component -> save_and_verify!
+            move_app = await server.easyeda_apply_change(binding_id=bp, **move_req, confirm=True)
+            assert move_app["execution_status"] == "executed"
+            move_saved = await server.easyeda_save_and_verify(binding_id=bp, **move_req, confirm=True)
+            assert move_saved["persistence_status"] == "verified"
+            assert move_saved["moved_pcb_component"]["layer"] == 2
+            assert move_saved["moved_pcb_component"]["rotation"] == 90
+            print("LIVE_PCB rejected_locked_and_connected=true move_pcb_component_verified=true")
+
+            # 4. Close and reopen entire editor session and re-verify persisted PCB state!
+            cli("session", "close", "--session", sid, "--destroy", "true")
+            owned.remove(sid)
+            sid = open_project(project)
+            focus(sid, PCB)
+            await s.list_sessions(transport="native")
+            reopened_bind = await s.bind(sid, PCB)
+            reopened_doc = await server.easyeda_inspect_document(binding_id=reopened_bind["binding_id"])
+            r3_final = next(c for c in reopened_doc["entities"] if c["designator"] == "R3")
+            assert abs(float(r3_final["x_mm"]) - 30.0) < 0.02
+            assert abs(float(r3_final["y_mm"]) - 20.0) < 0.02
+            assert r3_final["rotation"] == 90 and r3_final["layer"] == 2
+            print("LIVE_PCB full_session_close_reopen_verified=true")
+        finally:
+            await s.native.close()
+
+    with tempfile.TemporaryDirectory(prefix="easyeda-mcp-live-test-") as directory:
+        root = Path(directory)
+        project = root / "pcb_live.eprj3"
+        shutil.copytree(FIXTURE, project)
+        try:
+            asyncio.run(scenario(root, project))
+        finally:
+            for item in cli("session", "list"):
+                if item.get("origin") == "cli" and item.get("path") == str(project) and item.get("status") == "alive":
+                    owned.add(item["sessionId"])
+            for sid in list(owned):
+                cli("session", "close", "--session", sid, "--destroy", "true")
+                owned.remove(sid)
+    assert not root.exists() and not owned
+    print("LIVE_PCB owned_sessions_destroyed=true temporary_project_removed=true")

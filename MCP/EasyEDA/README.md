@@ -10,35 +10,45 @@ automatic extension installation or client configuration changes.
 
 ## Verified scope
 
-- 19 typed tools, two resources, strict session/document/epoch binding.
+- 20 typed tools, two resources, strict session/document/epoch binding.
 - Windows **JLCEDA 4.1.128.eafc08c8**: real official CLI and child MCP mapping,
-  schematic Source reads, true pin geometry, official `eda.sch_Netlist`, native DRC,
-  library search/read and two-project isolation. Unknown native builds/profiles
-  fail closed. V3 never launches; version alone never enables a write.
+  schematic Source reads, true pin geometry, official `eda.sch_Netlist`, native
+  schematic DRC, library search/read, **native PCB reads** (components, pads,
+  layers, board outline, copper summary, bounded local spatial pad neighborhood
+  window via `easyeda_inspect_pcb_pad_neighborhood`, detailed `eda.pcb_Drc.checkDetailed`
+  + Baseline Delta, and cross-document schematic-to-PCB netlist parity), and
+  two-project isolation. Unknown native builds/profiles fail closed. V3 never
+  launches; version alone never enables a write.
 - Local folder projects: real `.eprj3` JSON **manifest file inside a directory**,
   streamed `.esch2/.epcb2/.epan2/.ecfg` header/object records, DOCHEAD scopes,
   deletion atoms, keyed PAD_NET identities, schematic units and semantic diff.
   Historical fixture arrays remain supported; uncertified positional layouts and
   other vendor records remain **opaque**, not guessed. Coverage is incomplete.
-- **Four live-certified schematic controlled-write actions** (all requiring
+- **Six live-certified controlled-write actions** (all requiring
   `EASYEDA_MCP_MODE=controlled_write`, read-only preview, strict boolean
-  `confirm=true`, and `save_and_verify` with disk/canvas barriers, protected
-  reload, uncached Source/netlist, and whole-project atom checks — plus full
-  editor-session close/reopen verification):
-  - `set_component_properties`: bounded business properties on single-part components.
-  - `move_component`: disconnected single-part schematic components with real pins.
-  - `place_component`: single-part electrical components backed by real in-session
-    library search/readback (`library_uuid` + `device_uuid`), symbol pin geometry
-    verification, collision checks, and provenance-bound verification of any newly
-    imported `DEVICE`/`SYMBOL`/`FOOTPRINT` library copies alongside the new
-    `COMPONENT` and child `ATTR` atoms.
-  - `connect_pins`: same-page real schematic pin endpoints resolved from
-    `SCH_SourcePin.getGeometry` (no coordinate guessing), supporting collision-free
-    orthogonal wires and net-label stubs, net-conflict/ambiguity rejection,
-    exact `WIRE`/`LINE`/`ATTR(NET)` atom verification, and authoritative
-    `eda.sch_Netlist.getNetlist('JLCEDA')` connectivity proof.
-- Connected-component movement, multi-part/cross-page wiring, multi-part placement,
-  PCB writes, Gateway, routing and manufacturing automation remain
+  `confirm=true`, and `save_and_verify` with disk/readiness barriers, protected
+  reload, uncached model/netlist/parity, and whole-project atom checks — plus
+  full editor-session close/reopen verification):
+  - Schematic: `set_component_properties` (bounded business properties on
+    single-part components), `move_component` (disconnected single-part schematic
+    components), `place_component` (in-session library-verified single-part
+    electrical components with provenance-bound library import verification),
+    and `connect_pins` (same-page real-pin orthogonal wires / net-label stubs
+    verified by official `eda.sch_Netlist`).
+  - PCB:
+    - `move_pcb_component`: unlocked, unconnected PCB component move/rotation/
+      Top↔Bottom layer flip with exact `mil`/`mm` Decimal conversion, board
+      outline containment guard, pad transform prediction, and whole-project
+      `.epcb2` atom verification.
+    - `sync_schematic_to_pcb`: headless schematic-to-PCB import via official
+      `eda.pcb_Document.importChanges(schematicUuid, true)` (verified popup-free
+      on 4.1.128), previewing exact schematic-vs-PCB parity diff, preserving
+      existing matched component poses & copper/outline primitives, and verifying
+      full post-sync parity & fresh disk `.epcb2` `COMPONENT`/`ATTR`/`PAD_NET`
+      atoms.
+- Connected-component movement (schematic or PCB with attached copper), locked
+  PCB movement, multi-part/cross-page wiring, multi-part placement, PCB copper
+  routing/pour, Gateway, and manufacturing automation remain
   **UNSUPPORTED_CAPABILITY**. See measured limitations, not blanket claims.
 
 Only official `eda.sch_Netlist` establishes actual pin connectivity. Offline
@@ -102,6 +112,8 @@ these checks:
    - `{"action":"move_component","component_id":"<real disconnected ID>","x":310,"y":110}` (native **0.01-inch** units)
    - `{"action":"place_component","library_uuid":"<searched lib>","device_uuid":"<searched dev>","x":440,"y":220,"rotation":90,"designator":"SW1","properties":{"Value":"LIVE_SW"}}`
    - `{"action":"connect_pins","from_pin":{"component_id":"<c1>","pin":"2"},"to_pin":{"component_id":"<c2>","pin":"1"},"net":"NET_LINK","strategy":"auto"}`
+   - `{"action":"move_pcb_component","component_id":"<unlocked unconnected PCB id>","x":25.4,"y":25.4,"unit":"mm","rotation":90,"layer":"bottom"}`
+   - `{"action":"sync_schematic_to_pcb"}` (requires fresh authoritative `easyeda_query_schematic_nets` read for the project)
 2. `easyeda_apply_change` requires the same binding, preview/digest/revision and
    **strict boolean** `confirm=true`. It rechecks live and complete saved-file
    revisions, serializes writers by project/document and rejects expired,

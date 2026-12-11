@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -20,9 +21,13 @@ from typing import Literal
 from pydantic import Field, StrictBool, field_validator
 from .models import EdaError, StrictModel, Target
 from .operations import guard
+from .pcb import (board_outline_summary, compare_schematic_pcb_parity, extract_outline_geometry,
+                  parse_schematic_netlist_components, point_in_closed_polygons)
 from .project import manifest, project_path
 from .eprj3.records import read_records, _pairs, check_depth
-from .transports.native128 import digest, normalize_netlist, placement_eligibility, transform_pin
+from .transports.native128 import (digest, format_decimal, mil_to_mm_decimal, mm_to_mil_decimal,
+                                   normalize_netlist, normalize_pcb_angle, normalize_pcb_layer,
+                                   placement_eligibility, transform_pcb_pad, transform_pin)
 
 RESERVED = {"Symbol", "SymbolName", "Symbols", "Device", "DeviceName", "Devices", "Footprint",
             "FootprintName", "Footprints", "Unique ID", "Designator", "Reuse Block", "Group ID", "Channel ID", "Multi-Part Group"}
@@ -34,6 +39,8 @@ ALLOWED_ACTION_FIELDS = {
     "move_component": {"action", "component_id", "x", "y"},
     "place_component": {"action", "library_uuid", "device_uuid", "x", "y", "rotation", "mirror", "designator", "properties"},
     "connect_pins": {"action", "from_pin", "to_pin", "net", "strategy", "waypoints"},
+    "move_pcb_component": {"action", "component_id", "x", "y", "unit", "rotation", "layer"},
+    "sync_schematic_to_pcb": {"action"},
 }
 
 
@@ -45,14 +52,17 @@ class PinRef(StrictModel):
 
 
 class ChangeOperation(StrictModel):
-    action: Literal["set_component_properties", "move_component", "place_component", "connect_pins"]
+    action: Literal["set_component_properties", "move_component", "place_component",
+                    "connect_pins", "move_pcb_component", "sync_schematic_to_pcb"]
     component_id: str | None = Field(default=None, min_length=1, max_length=512)
     properties: dict[str, str] | None = None
     x: float | None = Field(default=None, strict=True)
     y: float | None = Field(default=None, strict=True)
+    unit: Literal["mil", "mm"] | None = None
+    layer: Literal[1, 2, "top", "bottom"] | None = None
     library_uuid: str | None = Field(default=None, min_length=1, max_length=512)
     device_uuid: str | None = Field(default=None, min_length=1, max_length=512)
-    rotation: Literal[0, 90, 180, 270] | None = None
+    rotation: float | None = Field(default=None, strict=True)
     mirror: StrictBool | None = None
     designator: str | None = Field(default=None, min_length=1, max_length=64)
     from_pin: PinRef | None = None
@@ -64,8 +74,17 @@ class ChangeOperation(StrictModel):
     @field_validator("rotation", mode="before")
     @classmethod
     def strict_rotation(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError("Rotation must be a finite number in degrees")
+        return value
+
+    @field_validator("layer", mode="before")
+    @classmethod
+    def strict_layer(cls, value):
         if isinstance(value, bool):
-            raise ValueError("Rotation must be an integer 0, 90, 180, or 270")
+            raise ValueError("Layer must be 1, 2, 'top', or 'bottom'")
         return value
 
     @field_validator("waypoints", mode="before")
@@ -325,10 +344,101 @@ def _expected_snapshot(snapshot: dict, operation: dict) -> dict:
     return value
 
 
+def _pcb_approx_equal(a, b, tol: float = 1e-3) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return math.isclose(float(a), float(b), rel_tol=0.0, abs_tol=tol)
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_pcb_approx_equal(a[k], b[k], tol) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_pcb_approx_equal(x, y, tol) for x, y in zip(a, b))
+    return a == b
+
+
+def _verify_pcb_snapshot(before_raw: dict, after_raw: dict, plan: Plan) -> dict:
+    op = plan.operation
+    action = op["action"]
+    target = plan.preview.target
+
+    if action == "move_pcb_component":
+        cid = op["component_id"]
+        before_by_id = {c["primitiveId"]: c for c in before_raw.get("components") or []}
+        after_by_id = {c["primitiveId"]: c for c in after_raw.get("components") or []}
+        if set(after_by_id) != set(before_by_id) or cid not in after_by_id:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh PCB component inventory changed unexpectedly during move_pcb_component")
+        for other_id, old_comp in before_by_id.items():
+            if other_id == cid:
+                continue
+            if not _pcb_approx_equal(after_by_id[other_id], old_comp):
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned change to non-target PCB component detected")
+        for field_name in ("freePads", "lines", "arcs", "vias", "outlines", "nets"):
+            if not _pcb_approx_equal(after_raw.get(field_name), before_raw.get(field_name)):
+                raise EdaError("PERSISTENCE_UNVERIFIED", f"Unplanned PCB {field_name} change detected during move_pcb_component")
+        moved = after_by_id[cid]
+        tx, ty = float(plan.meta["target_x_mil"]), float(plan.meta["target_y_mil"])
+        trot, tlayer = float(plan.meta["target_rotation"]), int(plan.meta["target_layer"])
+        if (not math.isclose(float(moved["x"]), tx, abs_tol=1e-2)
+                or not math.isclose(float(moved["y"]), ty, abs_tol=1e-2)
+                or not math.isclose(normalize_pcb_angle(moved.get("rotation", 0)), trot, abs_tol=1e-2)
+                or int(moved.get("layer", 0)) != tlayer):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh PCB component pose does not match planned move_pcb_component")
+        exp_pads = {p["primitiveId"]: p for p in plan.meta["expected_pads"]}
+        act_pads = {p["primitiveId"]: p for p in moved.get("pins") or []}
+        if set(act_pads) != set(exp_pads):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh PCB component pad set changed unexpectedly")
+        for pid, exp in exp_pads.items():
+            act = act_pads[pid]
+            if (act.get("padNumber") != exp["padNumber"] or act.get("net") != exp["net"]
+                    or int(act.get("layer", 0)) != int(exp["layer"])
+                    or not math.isclose(float(act["x"]), float(exp["x"]), abs_tol=0.3)
+                    or not math.isclose(float(act["y"]), float(exp["y"]), abs_tol=0.3)):
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh PCB component pad coordinates/layer/net do not match plan")
+        return {"moved_pcb_component": {
+            "primitive_id": cid, "designator": moved.get("designator", ""),
+            "x_mil": moved["x"], "y_mil": moved["y"],
+            "x_mm": format_decimal(mil_to_mm_decimal(moved["x"]), 4),
+            "y_mm": format_decimal(mil_to_mm_decimal(moved["y"]), 4),
+            "rotation": moved.get("rotation", 0), "layer": moved.get("layer"),
+            "pad_count": len(act_pads),
+        }}
+
+    if action == "sync_schematic_to_pcb":
+        parity_after = compare_schematic_pcb_parity(
+            plan.meta["schematic_netlist_raw"], after_raw, project_id=target.project_id
+        )
+        if parity_after["status"] != "matched":
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh PCB after sync_schematic_to_pcb does not match authoritative schematic netlist")
+        after_by_uid = {c.get("uniqueId"): c for c in after_raw.get("components") or [] if c.get("uniqueId")}
+        for uid, prev in (plan.meta.get("preserved_components") or {}).items():
+            act = after_by_uid.get(uid)
+            if (not act or act.get("primitiveId") != prev["primitiveId"]
+                    or not math.isclose(float(act["x"]), float(prev["x"]), abs_tol=1e-2)
+                    or not math.isclose(float(act["y"]), float(prev["y"]), abs_tol=1e-2)
+                    or not math.isclose(normalize_pcb_angle(act.get("rotation", 0)), float(prev["rotation"]), abs_tol=1e-2)
+                    or int(act.get("layer", 0)) != int(prev["layer"])):
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Existing matched PCB component pose changed unexpectedly during sync")
+        for field_name in ("lines", "arcs", "vias", "outlines"):
+            if not _pcb_approx_equal(after_raw.get(field_name), before_raw.get(field_name)):
+                raise EdaError("PERSISTENCE_UNVERIFIED", f"Existing PCB {field_name} changed unexpectedly during sync")
+        return {"sync_verified": {
+            "authoritative_schematic_source": "eda.sch_Netlist",
+            "parity_status": parity_after["status"],
+            "summary": parity_after["summary"],
+            "preserved_existing_component_count": len(plan.meta.get("preserved_components") or {}),
+        }}
+
+    raise EdaError("UNSUPPORTED_CAPABILITY", "Unrecognized PCB action during snapshot verification")
+
+
 def _verify_snapshot(before_raw: dict, after_raw: dict, plan: Plan) -> dict:
     op = plan.operation
     action = op["action"]
     target = plan.preview.target
+    if action in {"move_pcb_component", "sync_schematic_to_pcb"}:
+        return _verify_pcb_snapshot(before_raw, after_raw, plan)
     if action in {"set_component_properties", "move_component"}:
         if _stable_snapshot(after_raw) != _expected_snapshot(before_raw, op):
             raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh target/other-object readback does not match expected state")
@@ -456,7 +566,11 @@ def _disk_records(root, settings, target: Target | None = None) -> dict:
         if path.suffix.lower() in {".esch2", ".epcb2", ".epan2", ".ecfg"}:
             for r in read_records(path, root, settings):
                 if target and r.scope == target.document_id:
-                    if ((r.kind == "DOCHEAD" and (r.dialect != "vendor" or r.opaque or r.document_kind != "SCH_PAGE"))
+                    if target.document_kind == "PCB":
+                        if ((r.kind == "DOCHEAD" and (r.dialect != "vendor" or r.opaque or r.document_kind != "PCB"))
+                                or (r.kind in {"COMPONENT", "ATTR", "PAD_NET"} and r.opaque)):
+                            raise EdaError("UNSUPPORTED_CAPABILITY", "Target PCB component/attribute/pad-net storage profile is not certified")
+                    elif ((r.kind == "DOCHEAD" and (r.dialect != "vendor" or r.opaque or r.document_kind != "SCH_PAGE"))
                             or (r.kind in {"COMPONENT", "ATTR", "WIRE", "LINE"} and r.opaque)):
                         raise EdaError("UNSUPPORTED_CAPABILITY", "Target component/attribute/wire storage profile is not certified")
                 key = (r.file, r.scope, r.kind, r.entity_id)
@@ -694,6 +808,115 @@ def _verify_disk_connect(before: dict, after: dict, plan: Plan) -> None:
         raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned file or saved atom change detected during connect_pins")
 
 
+def _verify_disk_pcb_move(before: dict, after: dict, plan: Plan) -> list[str]:
+    op, target = plan.operation, plan.preview.target
+    cid = op["component_id"]
+    tfile = _target_file(before, target)
+    old_key, old_comp, old_attrs = _direct_component(before, target, cid)
+    try:
+        new_key, new_comp, new_attrs = _direct_component(after, target, cid)
+    except EdaError as exc:
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk PCB component atom is missing") from exc
+    if new_key != old_key or new_key[0] != tfile:
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Target PCB component moved to another file")
+    tx, ty = float(plan.meta["target_x_mil"]), float(plan.meta["target_y_mil"])
+    trot, tlayer = float(plan.meta["target_rotation"]), int(plan.meta["target_layer"])
+    if (not math.isclose(float(new_comp.get("x", math.nan)), tx, abs_tol=1e-2)
+            or not math.isclose(float(new_comp.get("y", math.nan)), ty, abs_tol=1e-2)
+            or not math.isclose(normalize_pcb_angle(new_comp.get("angle", 0)), trot, abs_tol=1e-2)
+            or int(new_comp.get("layerId", 0)) != tlayer):
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk PCB component pose does not match plan")
+    if new_comp == old_comp:
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk PCB component atom did not change; persistence unverified")
+    # Ensure non-pose fields on the target COMPONENT atom did not change.
+    pose_fields = {"x", "y", "angle", "layerId"}
+    if {k: v for k, v in old_comp.items() if k not in pose_fields} != {k: v for k, v in new_comp.items() if k not in pose_fields}:
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned non-pose field change on target PCB component")
+    # Verify across whole project: only target COMPONENT, its child ATTRs (pose/layer/mirror only), and DOCHEAD changed.
+    attr_pose_fields = {"x", "y", "angle", "layerId", "mirror"}
+    for key in before.keys() | after.keys():
+        old, new = before.get(key), after.get(key)
+        if old == new:
+            continue
+        file_name, scope, kind, entity_id = key
+        if file_name != tfile or scope != target.document_id or not isinstance(old, dict) or not isinstance(new, dict):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned file or saved atom change detected during move_pcb_component")
+        if kind == "COMPONENT" and entity_id == cid:
+            continue
+        if (kind == "ATTR" and old.get("parentId") == cid and new.get("parentId") == cid
+                and {k: v for k, v in old.items() if k not in attr_pose_fields}
+                == {k: v for k, v in new.items() if k not in attr_pose_fields}):
+            continue
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned saved PCB atom change detected during move_pcb_component")
+    return []
+
+
+def _verify_disk_pcb_sync(before: dict, after: dict, plan: Plan) -> list[str]:
+    target = plan.preview.target
+    tfile = _target_file(before, target)
+    sch_comps = parse_schematic_netlist_components(plan.meta["schematic_netlist_raw"], project_id=target.project_id)
+
+    # Verify every expected schematic component exists on fresh disk .epcb2 with matching Unique ID, Designator, and PAD_NET.
+    disk_comps_by_uid: dict[str, tuple[str, dict]] = {}
+    for key, val in after.items():
+        if key[0] == tfile and key[1] == target.document_id and key[2] == "COMPONENT" and isinstance(val, dict):
+            attrs = val.get("attrs") if isinstance(val.get("attrs"), dict) else {}
+            uid = str(attrs.get("Unique ID") or "")
+            if not uid or uid in disk_comps_by_uid:
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk PCB component Unique ID is missing or duplicated after sync")
+            disk_comps_by_uid[uid] = (key[3], val)
+    if set(disk_comps_by_uid) != set(sch_comps):
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk PCB component set does not match authoritative schematic netlist")
+
+    for uid, sch in sch_comps.items():
+        comp_id, _ = disk_comps_by_uid[uid]
+        des_attrs = [v for k, v in after.items()
+                     if k[0] == tfile and k[1] == target.document_id and k[2] == "ATTR"
+                     and isinstance(v, dict) and v.get("parentId") == comp_id and v.get("key") == "Designator"]
+        if len(des_attrs) != 1 or des_attrs[0].get("value") != sch["designator"]:
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Fresh disk PCB designator mismatch for {uid}")
+        pad_nets: dict[str, set[str]] = {}
+        for k, v in after.items():
+            if k[0] == tfile and k[1] == target.document_id and k[2] == "PAD_NET" and isinstance(v, dict):
+                keyed = json.loads(k[3])
+                if keyed[1] == comp_id:
+                    pad_nets.setdefault(keyed[2], set()).add(str(v.get("padNet") or ""))
+        for pin_num, expected_net in sch["pins"].items():
+            actual = sorted(pad_nets.get(pin_num, set()))
+            if len(actual) != 1 or actual[0] != expected_net:
+                raise EdaError("PERSISTENCE_UNVERIFIED", f"Fresh disk PCB PAD_NET mismatch for {sch['designator']}.{pin_num}")
+
+    # Allow only target .epcb2 PCB-scope COMPONENT/ATTR/PAD_NET/NET/FOOTPRINT_NET/DOCHEAD and newly imported library scopes.
+    before_scopes = {k[1] for k in before if k[0] == tfile}
+    imported_scopes: set[str] = set()
+    for key, val in after.items():
+        if key[0] == tfile and key[2] == "DOCHEAD" and key[1] not in before_scopes:
+            if isinstance(val, dict) and val.get("docType") in {"SYMBOL", "FOOTPRINT", "DEVICE"}:
+                imported_scopes.add(key[1])
+
+    changed_engineering_atoms = 0
+    allowed_pcb_sync_kinds = {"COMPONENT", "ATTR", "PAD_NET", "NET", "FOOTPRINT_NET", "DOCHEAD"}
+    for key in before.keys() | after.keys():
+        old, new = before.get(key), after.get(key)
+        if old == new:
+            continue
+        file_name, scope, kind, _ = key
+        if file_name != tfile:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned non-PCB project file change detected during sync_schematic_to_pcb")
+        if scope == target.document_id and kind in allowed_pcb_sync_kinds:
+            if kind != "DOCHEAD":
+                changed_engineering_atoms += 1
+            continue
+        if old is None and scope in imported_scopes:
+            changed_engineering_atoms += 1
+            continue
+        raise EdaError("PERSISTENCE_UNVERIFIED", f"Unplanned PCB atom change ({scope}/{kind}) detected during sync_schematic_to_pcb")
+
+    if plan.meta.get("parity_before_status") == "mismatch" and changed_engineering_atoms == 0:
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk PCB file did not change despite expected schematic sync diff")
+    return sorted(imported_scopes)
+
+
 def _verify_disk(before: dict, after: dict, plan: Plan) -> list[str]:
     op, target = plan.operation, plan.preview.target
     if op["action"] == "place_component":
@@ -701,6 +924,10 @@ def _verify_disk(before: dict, after: dict, plan: Plan) -> list[str]:
     if op["action"] == "connect_pins":
         _verify_disk_connect(before, after, plan)
         return []
+    if op["action"] == "move_pcb_component":
+        return _verify_disk_pcb_move(before, after, plan)
+    if op["action"] == "sync_schematic_to_pcb":
+        return _verify_disk_pcb_sync(before, after, plan)
     baseline_component = next(c for c in plan.baseline["snapshot"]["components"] if c["primitiveId"] == op["component_id"])
     requested = op.get("properties") or {}
     inherited = baseline_component.get("properties", {})
@@ -812,6 +1039,9 @@ class ChangeManager:
         if any(not math.isfinite(op[k]) or abs(op[k]) > 1_000_000 for k in ("x", "y")):
             raise EdaError("INVALID_ARGUMENT", "place_component requires finite x/y in native 0.01-inch units")
         rotation = op.get("rotation", 0)
+        if rotation not in {0, 90, 180, 270} or int(rotation) != rotation:
+            raise EdaError("INVALID_ARGUMENT", "place_component rotation must be 0, 90, 180, or 270 degrees")
+        rotation = int(rotation)
         mirror = op.get("mirror", False)
         designator = op.get("designator")
         if designator is not None:
@@ -1075,6 +1305,177 @@ class ChangeManager:
         }
         return meta, expected_diff
 
+    async def _plan_pcb_move(self, target: Target, op: dict, baseline: dict) -> tuple[dict, dict]:
+        if target.document_kind != "PCB":
+            raise EdaError("UNSUPPORTED_CAPABILITY", "move_pcb_component requires a bound PCB document")
+        if any(k not in op for k in ("component_id", "x", "y")):
+            raise EdaError("INVALID_ARGUMENT", "move_pcb_component requires component_id, x, and y")
+        if any(not math.isfinite(op[k]) for k in ("x", "y")):
+            raise EdaError("INVALID_ARGUMENT", "move_pcb_component requires finite x/y coordinates")
+        unit = op.get("unit") or "mil"
+        if unit == "mm":
+            x_mil_dec = mm_to_mil_decimal(op["x"])
+            y_mil_dec = mm_to_mil_decimal(op["y"])
+            x_mm_str = format_decimal(Decimal(str(op["x"])), 6)
+            y_mm_str = format_decimal(Decimal(str(op["y"])), 6)
+            x_mil = round(float(x_mil_dec), 4)
+            y_mil = round(float(y_mil_dec), 4)
+        else:
+            x_mil_dec = Decimal(str(op["x"]))
+            y_mil_dec = Decimal(str(op["y"]))
+            x_mm_str = format_decimal(mil_to_mm_decimal(x_mil_dec), 6)
+            y_mm_str = format_decimal(mil_to_mm_decimal(y_mil_dec), 6)
+            x_mil = float(op["x"])
+            y_mil = float(op["y"])
+        if abs(x_mil) > 1_000_000 or abs(y_mil) > 1_000_000:
+            raise EdaError("INVALID_ARGUMENT", "Target PCB coordinates exceed safe bounds")
+
+        cid = op["component_id"]
+        comps = [c for c in baseline["snapshot"].get("components") or [] if c["primitiveId"] == cid]
+        if len(comps) != 1:
+            raise EdaError("TARGET_MISMATCH", f"PCB component {cid} was not found uniquely on the bound board")
+        comp = comps[0]
+        _, raw_comp, _ = _direct_component(baseline["atoms"], target, cid)
+
+        # Safety Guard 1: Refuse locked PCB components.
+        if comp.get("locked") is True or raw_comp.get("locked") is True:
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Locked PCB component cannot be moved; unlock explicitly before editing")
+
+        # Safety Guard 2: Refuse components with connected copper tracks/arcs/vias on any pad.
+        pins = comp.get("pins") or []
+        if any(p.get("connectedPrimitives") for p in pins):
+            raise EdaError("UNSUPPORTED_CAPABILITY", "PCB component has connected copper tracks/vias; moving would break routing")
+        # Cross-check copper track endpoints against pad centers on matching layer.
+        for p in pins:
+            px, py, pl = float(p["x"]), float(p["y"]), p.get("layer")
+            for track in (*(baseline["snapshot"].get("lines") or []), *(baseline["snapshot"].get("arcs") or [])):
+                tl = track.get("layer")
+                if pl != 12 and tl != 12 and tl != pl:
+                    continue
+                if (math.hypot(px - float(track["startX"]), py - float(track["startY"])) <= 0.5
+                        or math.hypot(px - float(track["endX"]), py - float(track["endY"])) <= 0.5):
+                    raise EdaError("UNSUPPORTED_CAPABILITY", "PCB component pad touches a copper track endpoint; moving would break routing")
+
+        # Safety Guard 3: Validate board outline containment when a closed outline exists.
+        outline_geom = extract_outline_geometry(baseline["snapshot"].get("outlines") or [])
+        inside_outline = point_in_closed_polygons(x_mil, y_mil, outline_geom["closed_polygons"], outline_geom["segments"])
+        if inside_outline is False:
+            raise EdaError("INVALID_ARGUMENT", "Target PCB coordinates lie outside the closed board outline")
+
+        cur_x, cur_y = float(comp["x"]), float(comp["y"])
+        cur_rot = normalize_pcb_angle(comp.get("rotation", 0))
+        cur_layer = int(comp.get("layer", 1))
+        if cur_layer not in {1, 2}:
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Only Top (1) and Bottom (2) PCB component placement layers are certified")
+        target_rot = normalize_pcb_angle(op["rotation"]) if "rotation" in op else cur_rot
+        target_layer = normalize_pcb_layer(op["layer"]) if "layer" in op else cur_layer
+
+        if (math.isclose(x_mil, cur_x, abs_tol=1e-4) and math.isclose(y_mil, cur_y, abs_tol=1e-4)
+                and math.isclose(target_rot, cur_rot, abs_tol=1e-4) and target_layer == cur_layer):
+            raise EdaError("INVALID_ARGUMENT", "Target pose is identical to the current PCB component pose")
+
+        expected_pads = []
+        for p in pins:
+            nx, ny = transform_pcb_pad(p["x"], p["y"], cur_x, cur_y, cur_rot, cur_layer, x_mil, y_mil, target_rot, target_layer)
+            old_pl = int(p.get("layer", cur_layer))
+            new_pl = old_pl if old_pl not in {1, 2} else target_layer
+            expected_pads.append({
+                "primitiveId": p["primitiveId"],
+                "padNumber": str(p.get("padNumber", "")),
+                "net": str(p.get("net", "")),
+                "layer": new_pl,
+                "x": round(nx, 4),
+                "y": round(ny, 4),
+                "x_mm": format_decimal(mil_to_mm_decimal(nx), 4),
+                "y_mm": format_decimal(mil_to_mm_decimal(ny), 4),
+            })
+
+        meta = {
+            "component_id": cid,
+            "designator": comp.get("designator", ""),
+            "target_x_mil": x_mil,
+            "target_y_mil": y_mil,
+            "target_rotation": target_rot,
+            "target_layer": target_layer,
+            "expected_pads": expected_pads,
+        }
+        expected_diff = {
+            "action": "move_pcb_component",
+            "pcb": target.document_id,
+            "component_id": cid,
+            "designator": comp.get("designator", ""),
+            "input_unit": unit,
+            "units": {"native": "mil", "mm_per_mil": "0.0254", "angle": "degrees_ccw"},
+            "before": {
+                "x_mil": cur_x, "y_mil": cur_y,
+                "x_mm": format_decimal(mil_to_mm_decimal(cur_x), 6),
+                "y_mm": format_decimal(mil_to_mm_decimal(cur_y), 6),
+                "rotation": cur_rot, "layer": cur_layer,
+            },
+            "after": {
+                "x_mil": x_mil, "y_mil": y_mil,
+                "x_mil_exact": format_decimal(x_mil_dec, 6),
+                "y_mil_exact": format_decimal(y_mil_dec, 6),
+                "x_mm": x_mm_str, "y_mm": y_mm_str,
+                "rotation": target_rot, "layer": target_layer,
+            },
+            "expected_pads": expected_pads,
+            "safety_guards": {
+                "locked": False,
+                "connected_copper_count": 0,
+                "board_outline_checked": outline_geom["closed_polygon_count"] > 0,
+                "inside_board_outline": inside_outline,
+            },
+            "metadata_policy": "Only target PCB COMPONENT pose/layer, child ATTR pose/layer/mirror, and PCB DOCHEAD timestamps may update",
+        }
+        return meta, expected_diff
+
+    async def _plan_pcb_sync(self, target: Target, op: dict, baseline: dict) -> tuple[dict, dict]:
+        if target.document_kind != "PCB":
+            raise EdaError("UNSUPPORTED_CAPABILITY", "sync_schematic_to_pcb requires a bound PCB document")
+        board = baseline["snapshot"].get("board") or {}
+        schematic_uuid = board.get("schematicUuid")
+        if not schematic_uuid:
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Bound PCB is not associated with a schematic in a Board")
+        raw_sch, reason = self.sessions.native.fresh_schematic_netlist(target)
+        if raw_sch is None:
+            code = "SOURCE_CHANGED" if reason and "changed on disk" in reason else "UNSUPPORTED_CAPABILITY"
+            raise EdaError(code, reason or "Authoritative schematic netlist is required before sync_schematic_to_pcb")
+        parity_before = compare_schematic_pcb_parity(raw_sch, baseline["snapshot"], project_id=target.project_id)
+        pcb_by_uid = {c.get("uniqueId"): c for c in baseline["snapshot"].get("components") or [] if c.get("uniqueId")}
+        preserved = {}
+        for item in parity_before["matched_components"]:
+            uid = item["unique_id"]
+            c = pcb_by_uid[uid]
+            preserved[uid] = {
+                "primitiveId": c["primitiveId"],
+                "designator": c.get("designator", ""),
+                "x": float(c["x"]),
+                "y": float(c["y"]),
+                "rotation": normalize_pcb_angle(c.get("rotation", 0)),
+                "layer": int(c.get("layer", 1)),
+            }
+        meta = {
+            "schematic_uuid": schematic_uuid,
+            "schematic_name": board.get("schematicName"),
+            "schematic_netlist_raw": raw_sch if isinstance(raw_sch, str) else json.dumps(raw_sch, sort_keys=True),
+            "parity_before_status": parity_before["status"],
+            "preserved_components": preserved,
+        }
+        expected_diff = {
+            "action": "sync_schematic_to_pcb",
+            "pcb": target.document_id,
+            "schematic_uuid": schematic_uuid,
+            "schematic_name": board.get("schematicName"),
+            "already_in_sync": parity_before["status"] == "matched",
+            "parity_before": parity_before,
+            "preserved_existing_components": sorted(preserved),
+            "board_outline": board_outline_summary(baseline["snapshot"].get("outlines") or []),
+            "post_save_authority": "Authoritative eda.sch_Netlist parity + fresh disk .epcb2 COMPONENT/ATTR/PAD_NET verification",
+            "metadata_policy": "Only target .epcb2 COMPONENT/ATTR/PAD_NET/NET/FOOTPRINT_NET/DOCHEAD and newly imported SYMBOL/FOOTPRINT/DEVICE scopes may change",
+        }
+        return meta, expected_diff
+
     async def preview(self, binding_id: str, operation: ChangeOperation) -> dict:
         target = self.sessions.target(binding_id)
         self._fence(target)
@@ -1131,8 +1532,12 @@ class ChangeManager:
             }
         elif action == "place_component":
             meta, expected_diff = await self._plan_place(binding_id, target, op, baseline)
-        else:
+        elif action == "connect_pins":
             meta, expected_diff = await self._plan_connect(binding_id, target, op, baseline)
+        elif action == "move_pcb_component":
+            meta, expected_diff = await self._plan_pcb_move(target, op, baseline)
+        else:
+            meta, expected_diff = await self._plan_pcb_sync(target, op, baseline)
 
         self._fence(target)  # a different invocation may have become uncertain during preview reads
         preview = ChangePreview(preview_id=str(uuid.uuid4()), target=target, target_digest=digest(target.model_dump()),
@@ -1168,7 +1573,18 @@ class ChangeManager:
                 **({"designator": plan.operation["designator"]} if plan.operation.get("designator") else {}),
                 **({"properties": plan.operation["properties"]} if plan.operation.get("properties") else {}),
             }
-        return {"action": "connect_pins", "wires": plan.meta["wires"]}
+        if action == "connect_pins":
+            return {"action": "connect_pins", "wires": plan.meta["wires"]}
+        if action == "move_pcb_component":
+            return {
+                "action": "move_pcb_component",
+                "component_id": plan.meta["component_id"],
+                "x": plan.meta["target_x_mil"],
+                "y": plan.meta["target_y_mil"],
+                "rotation": plan.meta["target_rotation"],
+                "layer": plan.meta["target_layer"],
+            }
+        return {"action": "sync_schematic_to_pcb", "schematic_uuid": plan.meta["schematic_uuid"]}
 
     async def apply(self, binding_id: str, request: ApplyRequest) -> dict:
         guard("apply_change", mode=self.settings.mode, confirm=request.confirm)
@@ -1225,6 +1641,8 @@ class ChangeManager:
                 imported_scopes = _verify_disk(plan.baseline["atoms"], after["atoms"], plan)
                 if "placed_component" in details:
                     details["placed_component"]["imported_library_scopes"] = imported_scopes
+                if "sync_verified" in details:
+                    details["sync_verified"]["imported_library_scopes"] = imported_scopes
             except BaseException as exc:
                 plan.state = "persistence_unverified"
                 self.fences[self.key(target)] = "PERSISTENCE_UNVERIFIED"

@@ -87,6 +87,24 @@ Source updates. Fresh file/atom and model comparisons are the evidence.
 Invocation timeout explicitly means execution **is not interrupted**; the late
 result is discarded. Write requests enter OUTCOME_UNKNOWN and are never retried.
 
+For PCB documents (`EDMT_EditorDocumentType.PCB === 3`), `eda.sch_Document.waitForAllDocsConsistent`
+is documented schematic-only (returning `{ok:false,timeout:false}` when PCB is active).
+Measured 4.1.128 PCB consistency and persistence barriers are:
+
+1. `eda.dmt_EditorControl.waitForDocumentReady(current.tabId)` gates live PCB reads.
+2. Explicit `eda.pcb_Document.save()` must return `true`.
+3. `eda.sch_SourceDocument.waitForPersistReady({projectId,timeoutMs})` and
+   `getPersistState({projectId})` establish local folder disk quiescence (`isFolder=true`,
+   `pendingDocs=[]`, `pendingManifest=false`) even when PCB is active.
+4. Protected PCB tab close (`dmt_EditorControl.closeDocument(tabId)`) → reopen
+   (`dmt_EditorControl.openDocument(pcbUuid)`) → `waitForDocumentReady(tab)` → uncached
+   PCB snapshot + fresh `.epcb2` whole-project disk atom verification.
+
+Measured on 4.1.128: running `eda.pcb_Drc.checkDetailed` lazily populates an in-memory
+synthetic placeholder `UNIQUE<Designator>` on PCB components whose `Unique ID` is `""`
+without editing disk; the adapter canonicalizes this placeholder in its PCB snapshot
+digest so pure DRC reads never spuriously trigger revision drift.
+
 ## Measured matrix
 
 | Capability | 4.1.128 observation / adapter status |
@@ -96,13 +114,16 @@ result is discarded. Write requests enter OUTCOME_UNKNOWN and are never retried.
 | Session/document binding | live-verified, two distinct projects with same page IDs remain isolated |
 | Schematic component Source + pin geometry | live-verified on local folder project |
 | Official `sch_Netlist.getNetlist('JLCEDA')` | live-verified, JSON version 2.0.0; `components` is an object and pin networks live in `pinInfoMap` |
-| Native DRC / review | live-verified; intentional floating-pin warnings remain findings, never passed |
+| Native DRC / review | live-verified for schematic (`eda.sch_Drc.check`) and PCB (`eda.pcb_Drc.checkDetailed({includeGroups:true})`); incomplete/failed-rule/truncated reports never pass; Baseline Delta compares semantic findings |
 | Library search / device / symbol geometry | live-verified search/get and symbol geometry; get uses device.association.symbol, not search's top-level symbol; single-part symbol geometry verified for schematic placement; PCB pin-to-pad remapping remains uncertified |
 | `set_component_properties` | live-verified preview/apply/save/barriers/reload/fresh atoms/full session reopen |
 | `move_component` | same chain live-verified **only on unconnected single-part schematic components with real pins** |
 | `place_component` | live-verified preview/apply/save/barriers/reload/fresh atoms/full session reopen **only for single-part electrical components (`symbol.type=2`) backed by in-session library search/readback**, with provenance-bound `DEVICE`/`SYMBOL`/`FOOTPRINT` import verification and measured CCW-rotation + X-mirror pin prediction |
 | `connect_pins` | live-verified preview/apply/save/barriers/reload/fresh atoms/full session reopen **only for same-page single-part real pins** resolved from `SCH_SourcePin.getGeometry`; supports collision-free orthogonal wires and outward net-label stubs via `SCH_SourcePrimitiveWire.add`, verified by official `SCH_Netlist` (`pinInfoMap`) and whole-project atom checks |
-| PCB inspection/writes | actual PCB with library footprint captured offline; live PCB domain adapter unsupported |
+| Native PCB reads & spatial window | live-verified components, real pads (`getAllPinsByPrimitiveId` + `getConnectedPrimitives(false)`), active layers, board outlines (layer 11 polylines), copper lines/arcs/vias, PCB nets, bounded spatial pad neighborhood (`easyeda_inspect_pcb_pad_neighborhood`), and cross-document schematic-to-PCB netlist parity; zero disk hash changes |
+| `move_pcb_component` | live-verified preview/apply/save/barriers/reload/fresh `.epcb2` atoms/full session reopen for **unlocked, unconnected** PCB components (exact Decimal `mil`/`mm`, CCW rotation, Top↔Bottom flip, closed board-outline containment guard) |
+| `sync_schematic_to_pcb` | live-verified headless popup-free `eda.pcb_Document.importChanges(schematicUuid, true)` gated by fresh disk-hash-verified authoritative `eda.sch_Netlist`, verifying 100% post-sync parity, preserved existing component poses & copper/outlines, and fresh `.epcb2` `COMPONENT`/`ATTR`/`PAD_NET` + imported library scopes |
+| PCB copper routing / pour / panel native reads | unsupported (`UNSUPPORTED_CAPABILITY`) |
 | Actual `.eprj3` parsing/diff | header/object subset measured; keyed PAD_NET and LINE semantics, unknowns opaque |
 | Historical positional arrays | retained opaque; no vendor slot table is certified |
 | Cloud persistence, macOS/Linux native hosts | unverified, writes refused |
@@ -116,6 +137,17 @@ blanket permission for all V4 versions. This deliverable certifies the exact loc
 
 ## Known certification limits
 
+- `move_pcb_component` uses `eda.pcb_PrimitiveComponent.modify(id, {x, y, rotation, layer})`
+  in native `mil` units (with exact `Decimal("0.0254")` `mm` conversion). Measured on 4.1.128:
+  JLCEDA's native `modify` API does **not** reject locked components; our MCP layer enforces
+  the locked-component refusal AND connected-copper refusal (`getConnectedPrimitives(false)` +
+  copper track endpoint proximity check) at preview, preflight, and inside the write template.
+  Measured Top↔Bottom flip transform mirrors local Y (`ly -> -ly`) prior to CCW rotation by
+  `rotation`, verified against real asymmetric footprints (e.g. `C1525`).
+- `sync_schematic_to_pcb` uses `eda.pcb_Document.importChanges(schematicUuid, true)` (`force=true`
+  skips confirmation dialogs in headless sessions and waits for import completion). It requires
+  a fresh in-session `eda.sch_Netlist` read whose `.esch2`/`.ecfg` disk hashes have not drifted,
+  so preview and post-save verification never guess connectivity from offline files or switch tabs.
 - Placement imports engineering-library `SYMBOL`/`FOOTPRINT`/`DEVICE` copies into
   the target `.esch2` when the device is not already in the project library; disk
   verification binds each newly imported scope strictly to the preflight-verified
