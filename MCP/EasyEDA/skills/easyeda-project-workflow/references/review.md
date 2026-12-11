@@ -21,7 +21,12 @@ native ERC/DRC or authoritative pin match.
 
 Optional baseline accepts a previous complete same-project/document/transport
 review with identical expectation scope. Delta separates historical, introduced
-and resolved findings, including individual primitives inside aggregate DRC results.
+and resolved findings, including individual primitives inside aggregate schematic
+DRC results and semantic PCB DRC violations (stripping volatile `globalIndex`) plus
+schematic-to-PCB parity findings. For native PCB bindings, `expectations` is optional:
+`easyeda_review_design` evaluates `eda.pcb_Drc.checkDetailed`, cross-document
+schematic-to-PCB parity (when fresh authoritative `eda.sch_Netlist` is available),
+and any supplied pad expectations.
 Truncated/paginated/unavailable baselines or current checks are incomplete, never a
 pass. Baseline data cannot authorize editing or suppress a current error.
 Vendor net="" denotes an unassigned network, not a guessed No-Connect.

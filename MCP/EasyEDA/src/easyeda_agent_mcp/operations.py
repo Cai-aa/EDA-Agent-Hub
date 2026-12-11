@@ -22,7 +22,8 @@ class Operation:
 
 OPERATIONS = {name: Operation(name, Effect.READ) for name in (
     "detect_environment", "get_capabilities", "list_sessions", "list_documents", "search_docs",
-    "get_api_doc", "inspect_project", "inspect_document", "inspect_pins", "search_library",
+    "get_api_doc", "inspect_project", "inspect_document", "inspect_pins",
+    "inspect_pcb_pad_neighborhood", "search_library",
     "inspect_library_device", "check_design", "review_design", "compare_designs")}
 OPERATIONS["bind_target"] = Operation("bind_target", Effect.BIND)
 OPERATIONS["preview_change"] = Operation("preview_change", Effect.READ)

@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+from pathlib import Path
 import uuid
 from datetime import datetime
 from ..models import EdaError, Target
 from ..eprj3.records import check_depth
 from ..operations import guard
+from ..project import manifest, project_path
 from ..security import bounded_result
 from ..settings import Settings
 from .native_cli import NativeCLI
@@ -19,7 +22,8 @@ from . import native128
 
 # Internal domain operation names, NOT vendor MCP tool names.
 PROFILE = frozenset({"list_sessions", "list_documents", "inspect_project", "inspect_document", "inspect_pins",
-                     "search_library", "inspect_library_device", "query_schematic_nets", "check_design"})
+                     "inspect_pcb_pad_neighborhood", "search_library", "inspect_library_device",
+                     "query_schematic_nets", "check_design"})
 
 
 def checked_payload(value: dict) -> dict:
@@ -65,6 +69,7 @@ class ChildMCPTransport:
         self.vendor_profile = False
         self.session_paths: dict[str, str | None] = {}
         self.library_ids: dict[tuple[str, str], str] = {}
+        self.schematic_netlists: dict[str, dict] = {}
         self.lock = asyncio.Lock()
 
     async def connect(self):
@@ -217,6 +222,47 @@ class ChildMCPTransport:
         return {"session_id": session_id, "documents": documents, "project_id": project,
                 "connection_epoch": self.epoch, "transport": "native"}
 
+    def _schematic_files_digest(self, target: Target) -> str | None:
+        if not target.local_path:
+            return None
+        try:
+            root = project_path(target.local_path, self.settings)
+            files, _ = manifest(root, self.settings)
+            sch_entries = [(f["path"], f["sha256"]) for f in files
+                           if Path(f["path"]).suffix.lower() in {".esch2", ".ecfg"}]
+            return native128.digest(sch_entries)
+        except EdaError:
+            return None
+
+    def _record_schematic_netlist(self, target: Target, raw_netlist: str, revision: str) -> None:
+        if not isinstance(raw_netlist, str) or not raw_netlist:
+            return
+        self.schematic_netlists[target.project_id] = {
+            "project_id": target.project_id,
+            "document_id": target.document_id,
+            "revision": revision,
+            "raw_netlist": raw_netlist,
+            "sch_files_digest": self._schematic_files_digest(target),
+        }
+
+    def fresh_schematic_netlist(self, target: Target, explicit: dict | str | None = None) -> tuple[str | dict | None, str | None]:
+        """Return a fresh authoritative eda.sch_Netlist payload for target.project_id if available."""
+        if explicit is not None:
+            if isinstance(explicit, dict) and "raw_netlist" in explicit:
+                raw = explicit["raw_netlist"]
+            else:
+                raw = explicit
+            return raw, None
+        cached = self.schematic_netlists.get(target.project_id)
+        if not cached:
+            return None, "Run easyeda_query_schematic_nets on the schematic page first (or pass schematic_netlist) to capture the authoritative schematic netlist"
+        recorded_digest = cached.get("sch_files_digest")
+        if recorded_digest is not None:
+            current_digest = self._schematic_files_digest(target)
+            if current_digest != recorded_digest:
+                return None, "Schematic files changed on disk since the last authoritative eda.sch_Netlist read; re-run easyeda_query_schematic_nets on the schematic page"
+        return cached["raw_netlist"], None
+
     async def read(self, operation: str, target: Target, parameters: dict) -> dict:
         if target.connection_epoch != self.epoch:
             raise EdaError("TARGET_MISMATCH", "Native connection epoch changed; rebind target")
@@ -227,19 +273,25 @@ class ChildMCPTransport:
         if result.get("target") != target.model_dump():
             raise EdaError("TARGET_MISMATCH", "Native readback did not echo the exact bound target")
         revision = result.get("revision")
-        if not isinstance(revision, str) or not revision or len(revision) > 512 or result.get("complete") is not True:
+        allow_incomplete_check = (operation == "check_design"
+                                  and result.get("status") in {"incomplete", "unavailable", "check_error"})
+        if not isinstance(revision, str) or not revision or len(revision) > 512 or (
+                not allow_incomplete_check and result.get("complete") is not True):
             raise EdaError("CHECK_ERROR", "Native read lacks revision or complete readback evidence")
         bounded_result(result, self.settings.max_result_bytes)
         return result
 
     async def _vendor_read(self, operation: str, target: Target, parameters: dict) -> dict:
         guard(operation)
+        if target.document_kind == "PCB":
+            return await self._vendor_read_pcb(operation, target, parameters)
         if target.document_kind != "SCH_PAGE":
-            raise EdaError("UNSUPPORTED_CAPABILITY", "This measured profile certifies schematic reads only")
+            raise EdaError("UNSUPPORTED_CAPABILITY", "This measured profile certifies schematic and PCB reads only")
         args = {"project_id": target.project_id, "document_id": target.document_id, **parameters}
         async with self.lock:
             snapshot = await self._source(target.session_id, native128.SNAPSHOT, args)
             revision = native128.digest(snapshot)
+            self._record_schematic_netlist(target, snapshot.get("netlist", ""), revision)
             base = {"target": target.model_dump(), "revision": revision, "complete": True, "source": "live_api"}
             if operation == "inspect_document":
                 return {**base, "entities": snapshot["components"], "snapshot": snapshot,
@@ -281,9 +333,71 @@ class ChildMCPTransport:
                         "placement_pin_map": "symbol_geometry_verified" if eligibility["eligible"] else "unverified"}
         raise EdaError("UNSUPPORTED_CAPABILITY", "No calibrated native reader for this operation")
 
+    async def _vendor_read_pcb(self, operation: str, target: Target, parameters: dict) -> dict:
+        from ..pcb import (compare_schematic_pcb_parity, compute_pad_neighborhood,
+                           extract_pcb_component_pins, format_pcb_document_view,
+                           format_pcb_project_view, normalize_pcb_drc_check)
+        if operation not in {"inspect_project", "inspect_document", "inspect_pins",
+                             "inspect_pcb_pad_neighborhood", "check_design"}:
+            raise EdaError("UNSUPPORTED_CAPABILITY", f"Operation {operation} is not supported on a PCB binding")
+        args = {"project_id": target.project_id, "document_id": target.document_id}
+        async with self.lock:
+            snapshot = await self._source(target.session_id, native128.PCB_SNAPSHOT, args)
+            revision = native128.pcb_snapshot_digest(snapshot)
+            base = {"target": target.model_dump(), "revision": revision, "complete": True, "source": "live_api"}
+            if operation in {"inspect_document", "inspect_project"}:
+                raw_sch, reason = self.fresh_schematic_netlist(target, parameters.get("schematic_netlist"))
+                parity = (compare_schematic_pcb_parity(raw_sch, snapshot, project_id=target.project_id)
+                          if raw_sch is not None else {"status": "unavailable", "reason": reason})
+                if operation == "inspect_document":
+                    return {**base, **format_pcb_document_view(snapshot, parity=parity), "snapshot": snapshot}
+                return {**base, "project_id": target.project_id, **format_pcb_project_view(snapshot, parity=parity)}
+            if operation == "inspect_pins":
+                pins = extract_pcb_component_pins(snapshot, parameters["component_id"])
+                return {**base, "pins": pins, "api": "eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId",
+                        "units": {"native": "mil", "reported": "mm_and_mil", "mm_per_mil": "0.0254"}}
+            if operation == "inspect_pcb_pad_neighborhood":
+                window = compute_pad_neighborhood(
+                    snapshot,
+                    component_id=parameters.get("component_id"),
+                    pad_number=parameters.get("pad_number"),
+                    pad_primitive_id=parameters.get("pad_primitive_id"),
+                    radius_mm=parameters.get("radius_mm", 2.0),
+                    offset=parameters.get("offset", 0),
+                    limit=parameters.get("limit", 50),
+                )
+                return {**base, **window}
+            if operation == "check_design":
+                raw_check = await self._source(target.session_id, native128.PCB_CHECK, args)
+                after = await self._source(target.session_id, native128.PCB_SNAPSHOT, args)
+                if native128.pcb_snapshot_digest(after) != revision:
+                    raise EdaError("SOURCE_CHANGED", "PCB revision changed during native DRC check")
+                return normalize_pcb_drc_check(raw_check, target, revision)
+        raise EdaError("UNSUPPORTED_CAPABILITY", "No calibrated native PCB reader for this operation")
+
     async def write_capabilities(self, target: Target) -> dict:
-        if not self.vendor_profile or target.connection_epoch != self.epoch or target.document_kind != "SCH_PAGE":
-            raise EdaError("UNSUPPORTED_CAPABILITY", "Controlled writes require the measured native 4.1.128 schematic profile")
+        if not self.vendor_profile or target.connection_epoch != self.epoch:
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Controlled writes require the measured native 4.1.128 profile")
+        if target.document_kind == "PCB":
+            try:
+                async with self.lock:
+                    result = await self._source(target.session_id, native128.PCB_PROBE_WRITE,
+                        {"project_id": target.project_id, "document_id": target.document_id})
+                if not isinstance(result, dict):
+                    raise EdaError("UNSUPPORTED_CAPABILITY", "PCB write capability probe has no structured result")
+                state = native128.envelope(result.get("persist", {}))
+            except EdaError as exc:
+                if exc.code in {"TARGET_MISMATCH", "SOURCE_CHANGED"}:
+                    raise
+                raise EdaError("UNSUPPORTED_CAPABILITY", "Required native PCB write capability could not be verified") from exc
+            if result.get("methods") != ["function"] * 10 or state.get("isFolder") is not True:
+                raise EdaError("UNSUPPORTED_CAPABILITY", "Required PCB modify/save/disk/reload capabilities are unavailable")
+            if state.get("pendingDocs") != [] or state.get("pendingManifest") is not False:
+                raise EdaError("SOURCE_CHANGED", "Wait for external pending writes before previewing")
+            sync_ready = result.get("sync") == ["function", "function"] and bool((result.get("board") or {}).get("schematicUuid"))
+            return {"move_pcb_component": True, "sync_schematic_to_pcb": sync_ready}
+        if target.document_kind != "SCH_PAGE":
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Controlled writes require the measured native 4.1.128 schematic or PCB profile")
         try:
             async with self.lock:
                 result = await self._source(target.session_id, native128.PROBE_WRITE,
@@ -350,14 +464,35 @@ class ChildMCPTransport:
                     if spec.get("net") and created["net"].upper() != spec["net"].upper():
                         raise EdaError("OUTCOME_UNKNOWN", "Source wire net name did not match the planned net; do not retry")
                 return value
+            if action == "move_pcb_component":
+                result = await self._source(target.session_id, native128.PCB_MOVE,
+                    {"project_id": target.project_id, "document_id": target.document_id, "expected": expected,
+                     "expires_at_ms": expires_at_ms, **operation})
+                value = native128.envelope(result)
+                component = next((c for c in expected.get("components", []) if c["primitiveId"] == operation["component_id"]), {})
+                if (not isinstance(value, dict) or value.get("primitiveId") != operation["component_id"]
+                        or value.get("designator") != component.get("designator")
+                        or not math.isclose(float(value.get("x", math.nan)), float(operation["x"]), abs_tol=1e-2)
+                        or not math.isclose(float(value.get("y", math.nan)), float(operation["y"]), abs_tol=1e-2)):
+                    raise EdaError("OUTCOME_UNKNOWN", "PCB component move did not return the exact planned pose; do not retry")
+                return value
+            if action == "sync_schematic_to_pcb":
+                result = await self._source(target.session_id, native128.PCB_SYNC,
+                    {"project_id": target.project_id, "document_id": target.document_id, "expected": expected,
+                     "expires_at_ms": expires_at_ms, "schematic_uuid": operation["schematic_uuid"]})
+                value = native128.envelope(result)
+                if not isinstance(value, dict) or value.get("imported") is not True or not isinstance(value.get("designators"), list):
+                    raise EdaError("OUTCOME_UNKNOWN", "PCB importChanges did not return a verified sync summary; do not retry")
+                return value
             raise EdaError("UNSUPPORTED_CAPABILITY", "Unregistered controlled-write action")
 
     async def persist(self, target: Target) -> dict:
         guard("save_and_verify", confirm=True, mode=self.settings.mode)
         if not self.vendor_profile or target.connection_epoch != self.epoch:
             raise EdaError("TARGET_MISMATCH", "Native epoch/profile changed")
+        template = native128.PCB_PERSIST if target.document_kind == "PCB" else native128.PERSIST
         async with self.lock:
-            return await self._source(target.session_id, native128.PERSIST,
+            return await self._source(target.session_id, template,
                 {"project_id": target.project_id, "document_id": target.document_id,
                  "timeout_ms": max(1, int((self.settings.timeout - 2) * 1000 / 3))})
 
@@ -369,5 +504,6 @@ class ChildMCPTransport:
         self.vendor_profile = False
         self.session_paths.clear()
         self.library_ids.clear()
+        self.schematic_netlists.clear()
         # Do not silently reconnect a dead child or reuse its target epoch.
         self.epoch = str(uuid.uuid4())

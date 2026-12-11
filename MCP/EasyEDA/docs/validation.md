@@ -11,46 +11,48 @@ Delivered:
 
 - Actual CLI doc flags, CLI vs MCP envelopes, native --mcp stdio handshake and
   three generic upstream descriptors calibrated; only fixed internal templates
-  translate to the 19 typed downstream tools. No agent JS/eval/shell forwarding.
+  translate to the 20 typed downstream tools. No agent JS/eval/shell forwarding.
 - Exact build/profile and legacy/unknown fail-closed gates; explicit native opt-in.
 - Real schematic Source objects/pins, library search/device association/geometry,
-  official JLCEDA netlist pinInfoMap, detailed DRC, two-project isolation and
-  baseline Delta coverage. Native reads require the official canvas consistency
-  barrier; missing/truncated evidence cannot be passed.
+  official JLCEDA netlist pinInfoMap, detailed schematic DRC, **native PCB reads**
+  (components, real pads with `getConnectedPrimitives(false)`, active layers,
+  layer-11 board outlines, copper lines/arcs/vias, bounded local spatial pad
+  neighborhood window `easyeda_inspect_pcb_pad_neighborhood`, detailed PCB DRC
+  `eda.pcb_Drc.checkDetailed` with fail-closed `INCOMPLETE_RESULT`/truncation
+  handling, cross-document schematic-to-PCB netlist parity), two-project
+  isolation and baseline Delta coverage. Pure reads require official readiness
+  barriers and leave project disk hashes unchanged; missing/truncated evidence
+  cannot be passed.
 - Real native `.eprj3` manifest/directory layout and header/object record grammar,
   DOCHEAD IDs/domains, nullable attributes, tombstones, EOF delimiter variant,
   schematic units/LINE geometry and keyed PAD_NET mapping. New sanitized native
   fixture includes a connected schematic, PCB footprint and panel.
-- V1 preview/confirm/current-project policy and **four live-certified schematic
-  actions** on the measured 4.1.128 profile:
-  - `set_component_properties`: bounded business properties on single-part components.
-  - `move_component`: disconnected single-part schematic components with real
-    nonempty pin membership.
-  - `place_component`: single-part electrical components (`symbol.type=2`) backed
-    by real in-session library search/readback (`library_uuid` + `device_uuid`),
-    measured CCW-rotation + X-mirror symbol pin prediction, collision rejection,
-    and provenance-bound verification of newly imported `DEVICE`/`SYMBOL`/`FOOTPRINT`
-    library copies alongside the single new `COMPONENT` and child `ATTR` atoms.
-  - `connect_pins`: same-page single-part real schematic pins resolved from
-    `SCH_SourcePin.getGeometry` (never guessed coordinates), supporting
-    collision-free orthogonal wires and outward net-label stubs via
-    `SCH_SourcePrimitiveWire.add`, net-conflict/ambiguity rejection, exact
-    `WIRE`/`LINE`/`ATTR(NET)` atom checks, and authoritative `eda.sch_Netlist`
-    (`pinInfoMap`) connectivity proof with zero unintended third-pin net changes.
-  Direct native up-axis target storage, actual netlist component association and
-  canonical folder-path/project identity must match before writing; missing/
-  opaque/multipart storage is unsupported. Immutable hashes/target/revision/
-  epoch/expiry, same-document locks plus global write admission, project-wide
-  unsettled-edit protection and a server-wide uncertain-outcome fence, consumed
-  previews, complete save/disk+canvas waits/reload/uncached model and whole-
-  project atom verification remain enforced across all four actions.
+- V1 preview/confirm/current-project policy and **six live-certified actions**
+  on the measured 4.1.128 profile:
+  - Schematic (`set_component_properties`, `move_component`, `place_component`,
+    `connect_pins`) — all four live-certified with whole-project `.esch2` atom
+    and official `SCH_Netlist` verification.
+  - `move_pcb_component`: unlocked, unconnected PCB component move/rotation/
+    Top↔Bottom flip with exact `Decimal("0.0254")` `mil`/`mm` conversion, closed
+    board-outline containment guard, measured PCB pad transform verification, and
+    whole-project `.epcb2` atom checks (`COMPONENT`/`ATTR`/`DOCHEAD` only).
+  - `sync_schematic_to_pcb`: headless popup-free `eda.pcb_Document.importChanges(schematicUuid, true)`
+    gated by fresh disk-hash-verified authoritative `eda.sch_Netlist`, previewing
+    exact schematic-vs-PCB parity diff, preserving matched component poses and
+    copper/outline primitives, and verifying full post-sync parity + `.epcb2`
+    `COMPONENT`/`ATTR`/`PAD_NET` and imported library scopes.
+  All six actions enforce immutable hashes/target/revision/epoch/expiry,
+  same-document locks plus global write admission, project-wide unsettled-edit
+  protection, a server-wide uncertain-outcome fence, consumed previews, explicit
+  save/disk+readiness barriers/protected tab reload/uncached model and whole-
+  project atom verification, plus full editor-session close/reopen verification.
 - Parent MCP lifespan closes its private upstream child. Live setup explicitly
   destroys every owned editor session and deletes its disposable project folders.
 
-**Do not claim connected-component movement, cross-page/multi-part wiring,
-multi-part placement, PCB pin-to-pad remapping, full vendor format semantics,
-full native PCB inspection, cross-platform live certification or production/
-manufacturing sign-off.**
+**Do not claim connected-component movement (schematic or PCB with attached copper),
+locked PCB movement, cross-page/multi-part wiring, multi-part placement, PCB copper
+routing/pour, PCB pin-to-pad remapping, native panel engineering reads, full vendor
+format semantics, cross-platform live certification or production/manufacturing sign-off.**
 
 ## Commands and observed results
 
@@ -60,15 +62,16 @@ CPython **3.13.2**, MCP **2.3.0**, Pydantic **2.14.4**, pytest **9.2.0**.
 
 ```powershell
 MCP/EasyEDA/.venv/Scripts/python -m pytest MCP/EasyEDA/tests -q --tb=short
-# 216 passed, 2 skipped (both live tests require explicit opt-in)
+# 245 passed, 3 skipped (all three live tests require explicit opt-in)
 
 MCP/EasyEDA/.venv/Scripts/python MCP/EasyEDA/stdio_smoke.py
-# stdio_ok=true tools=19 resources=2 offline_read_only=true
+# stdio_ok=true tools=20 resources=2 offline_read_only=true
 # source_unchanged=true writes_denied=true strict_confirm=true
 
 MCP/EasyEDA/.venv/Scripts/python -m compileall -q MCP/EasyEDA/src
 # successful
 
+$env:PYTHONUTF8='1'
 MCP/EasyEDA/.venv/Scripts/python MCP/EasyEDA/probe_environment.py
 # PE 4.1.128; CLI 4.1.128.eafc08c8; help/search/doc api/doc format/mcp_help available
 # passive/diagnostic run launches no MCP server or project
@@ -76,13 +79,13 @@ MCP/EasyEDA/.venv/Scripts/python MCP/EasyEDA/probe_environment.py
 uv build --project MCP/EasyEDA --out-dir MCP/EasyEDA/dist
 # sdist + py3-none-any wheel built successfully (ignored output)
 
-# Explicit real editor integration, including actual OUTER stdio MCP:
+# Explicit real editor integration, including actual OUTER stdio MCP (SCH + PCB + Sync):
 $env:EASYEDA_MCP_LIVE_TEST='1'
 $env:EASYEDA_MCP_MODE='controlled_write'
 MCP/EasyEDA/.venv/Scripts/python -m pytest MCP/EasyEDA/tests/test_live_workflow.py -q -s --tb=short
 Remove-Item Env:EASYEDA_MCP_LIVE_TEST
 Remove-Item Env:EASYEDA_MCP_MODE
-# 2 passed in 170.84s (full two-test run; see log below)
+# 3 passed in 361.13s (full three-test run; see log below)
 
 git diff --check
 # clean
@@ -103,7 +106,7 @@ are ignored and excluded. Native fixture lines are pinned to LF in .gitattribute
 
 ## Real live evidence
 
-Observed complete log from the two-test run:
+Observed complete log from the three-test run:
 
 ```text
 LIVE readonly_hashes_unchanged=true dual_project_binding_isolated=true official_netlist_review=true
@@ -114,9 +117,14 @@ LIVE place_component preview_apply_save_barriers_reload_fresh_verified=true
 LIVE connect_pins wire_and_net_label_netlist_verified=true
 LIVE full_session_close_reopen_verified=true untouched_beta_hashes=true
 LIVE owned_sessions_destroyed=true temporary_projects_removed=true
-LIVE_STDIO native_netlist_review=true four_confirmed_actions_persisted=true full_session_reopen=true
+LIVE_STDIO native_netlist_review=true six_confirmed_actions_persisted=true pcb_sync_and_move_reopen=true
 LIVE_STDIO owned_sessions_destroyed=true temporary_project_removed=true
-2 passed in 170.84s
+LIVE_PCB readonly_hashes_unchanged=true spatial_window=true drc_and_parity=true
+LIVE_PCB sync_schematic_to_pcb_verified=true drc_delta_netlist_error_resolved=true
+LIVE_PCB rejected_locked_and_connected=true move_pcb_component_verified=true
+LIVE_PCB full_session_close_reopen_verified=true
+LIVE_PCB owned_sessions_destroyed=true temporary_project_removed=true
+3 passed in 361.13s
 ```
 
 Test 1 runs the registered tool wrappers against real native child MCP on two
@@ -144,15 +152,23 @@ close/reopen rechecks all persisted values, coordinates, placed component/pins
 and connected nets.
 
 Test 2 uses a **real MCP ClientSession over the parent Python stdio server**, then
-that server's real native child stdio, the editor and disk. It calls netlist and
-review, submits JSON operations for **all four** schematic actions
-(`set_component_properties`, `move_component`, `place_component` reusing project
-library `C25744`, and `connect_pins` wiring `R3.2` to `R4.1` on `STDIO_NET`)
-through the public MCP schemas, applies with strict `confirm=true`, saves/verifies,
-closes/reopens the entire editor session and rechecks every persisted component
-and authoritative net through the public `inspect_document` and
-`query_schematic_nets` tools. Internal snapshot data is not exposed as an
-unpaginated public duplicate.
+that server's real native child stdio, the editor and disk. It executes **all six**
+controlled actions (`set_component_properties`, `move_component`, `place_component`
+reusing project library `C25744`, `connect_pins` wiring `R3.2` to `R4.1` on
+`STDIO_NET`, then switching to `PCB1` for `sync_schematic_to_pcb`, bounded local
+pad neighborhood inspection via `easyeda_inspect_pcb_pad_neighborhood`, and
+`move_pcb_component` moving/rotating/flipping `R4` in `mm` units to `25.4, 25.4 mm`,
+`90°`, `bottom`) through public MCP schemas, applies with strict `confirm=true`,
+saves/verifies, closes/reopens the entire editor session and rechecks every persisted
+schematic & PCB component and pad net through public read tools.
+
+Test 3 verifies dedicated native PCB read-only hash invariance (`inspect_project`,
+`inspect_document`, `inspect_pins`, `inspect_pcb_pad_neighborhood`, `check_design`
+via `pcb_Drc.checkDetailed`, `review_design` with schematic-to-PCB parity),
+`sync_schematic_to_pcb` + Baseline DRC Delta (`Netlist Error` resolved), real native
+locked-component and connected-copper-track safety rejections on `R1`/`R2`,
+`read_only`/page-switch rejections, `move_pcb_component` on `R3` (`30.0, 20.0 mm`,
+`90°`, `bottom`), and full editor-session close/reopen verification.
 
 Test setup only uses exact paths under newly created
 `TEMP/easyeda-mcp-live-test-*` directories. Native open returns a session before
@@ -268,5 +284,5 @@ incomplete/authoritative=false.
 5. Historical V3.2.186 help timeout and its safety fix remain in compatibility.md;
    it is not rewritten as a successful native probe.
 
-Only `MCP/EasyEDA` is changed. Local branch: `feat/easyeda-place-connect`; no
+Only `MCP/EasyEDA` is changed. Local branch: `feat/easyeda-pcb-sync`; no
 push, PR, GitHub/API or remote operation is performed.

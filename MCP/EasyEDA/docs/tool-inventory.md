@@ -1,6 +1,6 @@
 # Tool inventory — 0.1.0 / V1 controlled subset
 
-19 tools and two resources. Default mode is read_only; registration never proves
+20 tools and two resources. Default mode is read_only; registration never proves
 host capability. Exact measured Windows native profile: 4.1.128.eafc08c8.
 
 | Tool | Contract |
@@ -12,15 +12,16 @@ host capability. Exact measured Windows native profile: 4.1.128.eafc08c8.
 | `easyeda_bind_target` | Exact session/document/project; opaque binding, observed local path and epoch |
 | `easyeda_search_docs` | Bounded validated query; official --search, pagination |
 | `easyeda_get_api_doc` | Targeted class/type and optional API method; actual class-name/method-name flags |
-| `easyeda_inspect_project` | Offline manifest/index or scoped native schematic snapshot |
-| `easyeda_inspect_document` | Offline entities/opaque provenance or current-page Source components and netlist snapshot; bounded pages |
-| `easyeda_inspect_pins` | Exact component; native real Source geometry or incomplete offline static declarations |
+| `easyeda_inspect_project` | Offline manifest/index, scoped native schematic snapshot, or live PCB project/layer/outline/copper/parity summary |
+| `easyeda_inspect_document` | Offline entities/opaque provenance, current-page schematic Source components, or live PCB components/pads/layers/outline/copper/parity; bounded pages |
+| `easyeda_inspect_pins` | Exact component; native schematic Source geometry, native PCB component pads + connected copper, or incomplete offline static declarations |
+| `easyeda_inspect_pcb_pad_neighborhood` | Bounded local spatial window around one PCB pad (`radius_mm` default `2.0`, max `20.0`), returning distance-sorted neighbor pads (paginated) and nearby tracks/vias/board-outline summaries |
 | `easyeda_search_library` | Native bounded search, records actual device/library references; no place/install |
 | `easyeda_inspect_library_device` | Previously searched device in same session; actual device, symbol geometry, and `placement_eligibility` for single-part schematic placement |
 | `easyeda_query_schematic_nets` | Only official eda.sch_Netlist; page/Unique ID/subpart/pin association, no inferred networks |
-| `easyeda_check_design` | Detailed same-target/revision native DRC; offline unavailable |
+| `easyeda_check_design` | Detailed same-target/revision native schematic DRC (`sch_Drc.check`) or native PCB DRC (`pcb_Drc.checkDetailed`); offline unavailable |
 | `easyeda_compare_designs` | Workspace-contained saved projects, bounded semantic/static-network/opaque comparison; authoritative=false |
-| `easyeda_review_design` | Scoped page/component/pin/unit/net expectations; optional complete same-scope `baseline` for historical/introduced/resolved Delta |
+| `easyeda_review_design` | Schematic scoped expectations + DRC + Delta, or native PCB DRC + cross-document schematic-to-PCB netlist parity + optional expectations + Delta |
 | `easyeda_preview_change` | binding + strict ChangeOperation; no write; returns preview/digest/revision/hash/epoch/expiry and full expected differences |
 | `easyeda_apply_change` | binding + preview_id + target_digest + base_revision + **strict boolean confirm=true**, controlled_write only |
 | `easyeda_save_and_verify` | Same request/confirmation; known applied preview only; explicit save/disk+canvas waits/reload/fresh whole-project atoms |
@@ -44,6 +45,27 @@ Enabled schematic actions:
 ```json
 {"action":"connect_pins","from_pin":{"component_id":"<c1>","pin":"2","page":"<page>"},"to_pin":{"component_id":"<c2>","pin":"1","page":"<page>"},"net":"NET_SW_LINK","strategy":"auto","waypoints":[[120,140],[180,140]]}
 ```
+
+Enabled PCB actions (bound `document_kind="PCB"`):
+
+```json
+{"action":"move_pcb_component","component_id":"<unlocked unconnected PCB id>","x":25.4,"y":25.4,"unit":"mm","rotation":90,"layer":"bottom"}
+```
+
+```json
+{"action":"sync_schematic_to_pcb"}
+```
+
+PCB coordinates use native **`mil`** (`1 mil = 0.0254 mm` exact `Decimal`; `"mm"`
+input is converted via exact `Decimal` and both representations are reported).
+`move_pcb_component` refuses locked components, refuses components with connected
+copper tracks/arcs/vias, validates closed board-outline containment when present,
+and verifies predicted pad coordinates/layers plus whole-project `.epcb2` atoms.
+`sync_schematic_to_pcb` requires a fresh disk-hash-verified authoritative
+`eda.sch_Netlist` read for the project, runs headless popup-free
+`eda.pcb_Document.importChanges(schematicUuid, true)`, preserves matched component
+poses and copper/outline primitives, and verifies full post-sync parity plus fresh
+`.epcb2` `COMPONENT`/`ATTR`/`PAD_NET` and imported library scopes.
 
 Coordinates are native **0.01 inch** (`yAxisDirection="up"`). Move requires real
 nonempty pin membership and does not reroute connected pins. `place_component`
@@ -74,8 +96,8 @@ forwarded to JavaScript.
 Actual vendor MCP advertises lceda-pro.help/discover/call, not our domain names.
 The parent privately translates fixed operation templates; none of those generic
 upstream commands, `code`, `code_file`, arbitrary method/path or argv is an agent
-parameter. Runtime build, descriptor shapes and target are checked. Native PCB
-and panel engineering reads remain unsupported rather than using schematic APIs.
+parameter. Runtime build, descriptor shapes and target are checked. Native panel
+engineering reads and PCB copper routing/pour remain unsupported.
 
 Resources:
 

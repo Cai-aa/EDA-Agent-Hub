@@ -20,12 +20,12 @@
 ## Layers
 
 ```text
-strict MCP tools (19) / resources (2)
+strict MCP tools (20) / resources (2)
   -> settings + closed effect registry + exact target binding
   -> NativeCLI (passive-gated help/search/targeted docs)
-  -> ChildMCPTransport -> measured native128 fixed source templates
+  -> ChildMCPTransport -> measured native128 fixed source templates (SCH + PCB)
   -> OfflineTransport -> bounded native/fixture records -> semantic index/diff
-  -> authoritative netlist / native check / scoped Delta review
+  -> authoritative netlist / native SCH & PCB DRC / scoped Delta & parity review
   -> ChangeManager: preview -> guarded apply -> persist + fresh full-atom verify
 ```
 
@@ -39,8 +39,8 @@ strict MCP tools (19) / resources (2)
 | transports/native128 | measured static templates and explicit envelope/netlist normalization |
 | eprj3/records,schema,index | header/object + legacy fixture parsing, scopes, opaque provenance, units |
 | project/diff | complete file hash manifests, ordinary drift detection, scoped semantic comparison |
-| library/schematic/pcb | domain authority rules; unsupported native PCB profile stays closed |
-| review | requested pin checks + native check completeness + optional baseline Delta |
+| library/schematic/pcb | domain authority rules; live PCB views, spatial pad neighborhood window, DRC normalization & schematic-PCB parity |
+| review | requested pin checks + native SCH/PCB check completeness + optional baseline Delta |
 | persistence | immutable plans, single-writer/fence state, target and full-atom persistence verification |
 
 ## Native wire calibration
@@ -73,11 +73,14 @@ project/page and its parent project. No unsupported reader activates a document
 or pretends another project's result belongs to the binding. Local paths come
 only from actual session enumeration, never fabricated cloud paths.
 
-The read snapshot includes current-page Source components/real pins and official
-project netlist. Its digest scopes live reads/checks. **This is not a full drawing
-snapshot**; native PCB/panel engineering readers remain unsupported. V1 adds full
-file/atom manifests so preflight and persistence verification cover unrelated
-objects and opaque content too. Pure reads perform no save, reload or activation.
+The schematic read snapshot includes current-page Source components/real pins and
+official project netlist; the PCB read snapshot includes live components, real
+component/free pads with `getConnectedPrimitives(false)`, active layers, board
+outlines (layer 11 polylines), copper lines/arcs/vias, PCB nets and board-to-schematic
+association, guarded by `dmt_EditorControl.waitForDocumentReady`. Native panel
+readers remain unsupported. V1 adds full file/atom manifests so preflight and
+persistence verification cover unrelated objects and opaque content too. Pure
+reads perform no save, reload or activation.
 
 ## Offline format and diff
 
@@ -174,9 +177,20 @@ Enabled actions:
   disk and authoritative same-net electrical connectivity with zero unintended third-pin net
   changes via official `SCH_Netlist.getNetlist('JLCEDA')`)
 
-All four actions require a direct single-part native up-axis schematic storage profile and
-local canonical folder-path SHA-256 matching the measured project identity, not manifest.uuid
-or an unverified session path alias.
+- `move_pcb_component` (unlocked, unconnected PCB components on Top/Bottom layer;
+  explicit `mil`/`mm` Decimal conversion, arbitrary rotation in degrees CCW, optional
+  Top↔Bottom layer flip, closed board-outline containment guard, measured PCB pad
+  transform verification, and fresh whole-project `.epcb2` atom verification)
+- `sync_schematic_to_pcb` (headless `eda.pcb_Document.importChanges(schematicUuid, true)`
+  gated by a fresh disk-hash-verified authoritative `eda.sch_Netlist`; previews exact
+  schematic-vs-PCB component/pad parity diff, preserves existing matched component poses
+  and copper/outline primitives, and verifies full post-sync parity plus fresh `.epcb2`
+  `COMPONENT`/`ATTR`/`PAD_NET` atoms and imported library scopes)
+
+Schematic actions require a direct single-part native up-axis schematic storage profile,
+and PCB actions require direct native `.epcb2` `COMPONENT`/`ATTR`/`PAD_NET` storage;
+all six actions require local canonical folder-path SHA-256 matching the measured project
+identity, not manifest.uuid or an unverified session path alias.
 Source properties are whole-table writes, so the preview explicitly includes
 inherited values materialized on the same component. Disk verification allows
 only those predicted values/target ATTR creation, the planned component/attribute
@@ -188,16 +202,20 @@ Document writer clocks and explicitly documented drawing update timestamps are
 not engineering edits. Fresh Source/netlist must equal the expected complete
 component and connectivity state, including non-target components and pins.
 
-Connected movement, cross-page wiring, multi-part placement/wiring, complex obstacle
-autorouting beyond collision-free orthogonal/stub planning, and all native PCB/panel
-engineering reads/writes remain unsupported. General standalone save, reload and
-routing effects remain closed; they cannot bypass the manager.
+Connected movement (schematic pins on nets or PCB components with attached copper),
+locked PCB movement, cross-page wiring, multi-part placement/wiring, complex obstacle
+autorouting, PCB copper routing/pour, and native panel reads/writes remain unsupported.
+General standalone save, reload and routing effects remain closed; they cannot bypass the manager.
 
-Both persistence chains matter: Source waitForPersistReady and getPersistState
-must establish local disk quiescence, while sch_Document.waitForAllDocsConsistent
-establishes canvas convergence. A cloud notApplicable result is not local disk
-proof. Protected tab reload happens only after a confirmed known change and
-successful save/barriers. No parse/model cache is used for verification.
+Both persistence chains matter: for schematic edits, `sch_Document.save()` + Source
+`waitForPersistReady` + `getPersistState` establish local disk quiescence while
+`sch_Document.waitForAllDocsConsistent` establishes schematic canvas convergence;
+for PCB edits, `pcb_Document.save()` + `sch_SourceDocument.waitForPersistReady` +
+`getPersistState` establish local disk quiescence while protected tab close/reopen +
+`dmt_EditorControl.waitForDocumentReady` establishes fresh reloaded PCB state. A cloud
+notApplicable result is not local disk proof. Protected tab reload happens only after a
+confirmed known change and successful save/barriers. No parse/model cache is used for
+verification.
 
 ## Threat model and residual limits
 

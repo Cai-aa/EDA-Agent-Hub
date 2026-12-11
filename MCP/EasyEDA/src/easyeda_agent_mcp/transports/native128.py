@@ -6,9 +6,13 @@ fixed async body; values travel exclusively in the JSON args object.
 """
 from __future__ import annotations
 
+from decimal import Decimal, DecimalException, localcontext
 import hashlib
 import json
+import math
 from ..models import EdaError
+
+MM_PER_MIL = Decimal("0.0254")
 
 VERSION = "4.1.128.eafc08c8"
 DESCRIPTORS = {
@@ -144,6 +148,177 @@ if(!geometry) throw new Error('LIBRARY_UNAVAILABLE');
 return {device,geometry};
 """
 
+# Measured 4.1.128 native PCB templates (EDMT_EditorDocumentType.PCB === 3).
+# Never activate/switch tabs implicitly; every invocation checks focus & project.
+PCB_PREAMBLE = """
+const a=__CLI__.args;
+const project=await eda.dmt_Project.getCurrentProjectInfo();
+const current=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if(project?.uuid!==a.project_id || current?.uuid!==a.document_id || current?.parentProjectUuid!==a.project_id || current?.documentType!==3)
+ throw new Error('TARGET_MISMATCH: project/pcb changed');
+const pcbs=await eda.dmt_Pcb.getAllPcbsInfo();
+const pcb=Array.isArray(pcbs)?pcbs.find(p=>p.uuid===a.document_id):null;
+if(!pcb) throw new Error('TARGET_MISMATCH: pcb not enumerated');
+const boards=await eda.dmt_Board.getAllBoardsInfo();
+const board=Array.isArray(boards)?boards.find(b=>b.pcb?.uuid===a.document_id)||null:null;
+"""
+PCB_SNAPSHOT_FUNCTION = """
+const readPcbSnapshot=async()=>{
+const ready=await eda.dmt_EditorControl.waitForDocumentReady(current.tabId,a.timeout_ms??10000);
+if(ready!==true) throw new Error('CANVAS_UNAVAILABLE');
+const origin=await eda.pcb_Document.getCanvasOrigin();
+const layersRaw=await eda.pcb_Layer.getAllLayers();
+const layers=(Array.isArray(layersRaw)?layersRaw:[]).filter(l=>l.layerStatus!==0)
+ .map(l=>({id:l.id,name:String(l.name??''),type:String(l.type??''),status:l.layerStatus,locked:Boolean(l.locked)}));
+const compsRaw=await eda.pcb_PrimitiveComponent.getAll();
+if(!Array.isArray(compsRaw)||compsRaw.length>2000) throw new Error('RESULT_TOO_LARGE');
+const compPadIds=new Set();
+const components=[];
+for(const c of compsRaw){
+ const cid=c.getState_PrimitiveId();
+ const pinsRaw=await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(cid);
+ const pins=[];
+ for(const p of (Array.isArray(pinsRaw)?pinsRaw:[])){
+  const pid=p.getState_PrimitiveId();
+  compPadIds.add(pid);
+  const connRaw=await p.getConnectedPrimitives(false);
+  const connected=(Array.isArray(connRaw)?connRaw:[]).map(x=>({primitiveId:x.getState_PrimitiveId(),primitiveType:String(x.getState_PrimitiveType()??'')}));
+  connected.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
+  pins.push({primitiveId:pid,parentComponentId:cid,padNumber:String(p.getState_PadNumber()??''),
+   net:String(p.getState_Net()??''),layer:p.getState_Layer(),x:p.getState_X(),y:p.getState_Y(),
+   rotation:p.getState_Rotation(),pad:p.getState_Pad(),hole:p.getState_Hole(),
+   padType:p.getState_PadType(),locked:Boolean(p.getState_PrimitiveLock()),connectedPrimitives:connected});
+ }
+ pins.sort((u,v)=>u.padNumber.localeCompare(v.padNumber)||u.primitiveId.localeCompare(v.primitiveId));
+ const fp=c.getState_Footprint();
+ components.push({primitiveId:cid,designator:String(c.getState_Designator()??''),
+  name:String(c.getState_Name()??''),uniqueId:String(c.getState_UniqueId()??''),
+  footprint:fp?{uuid:fp.uuid,libraryUuid:fp.libraryUuid,name:String(fp.name??'')}:null,
+  layer:c.getState_Layer(),x:c.getState_X(),y:c.getState_Y(),rotation:c.getState_Rotation(),
+  locked:Boolean(c.getState_PrimitiveLock()),pins});
+}
+components.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
+const allPadsRaw=await eda.pcb_PrimitivePad.getAll();
+const freePads=[];
+for(const p of (Array.isArray(allPadsRaw)?allPadsRaw:[])){
+ const pid=p.getState_PrimitiveId();
+ if(compPadIds.has(pid)) continue;
+ freePads.push({primitiveId:pid,parentComponentId:null,padNumber:String(p.getState_PadNumber()??''),
+  net:String(p.getState_Net()??''),layer:p.getState_Layer(),x:p.getState_X(),y:p.getState_Y(),
+  rotation:p.getState_Rotation(),pad:p.getState_Pad(),hole:p.getState_Hole(),
+  padType:p.getState_PadType(),locked:Boolean(p.getState_PrimitiveLock())});
+}
+freePads.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
+const linesRaw=await eda.pcb_PrimitiveLine.getAll();
+if(!Array.isArray(linesRaw)||linesRaw.length>20000) throw new Error('RESULT_TOO_LARGE');
+const lines=linesRaw.map(l=>({primitiveId:l.getState_PrimitiveId(),net:String(l.getState_Net()??''),
+ layer:l.getState_Layer(),startX:l.getState_StartX(),startY:l.getState_StartY(),
+ endX:l.getState_EndX(),endY:l.getState_EndY(),width:l.getState_LineWidth(),locked:Boolean(l.getState_PrimitiveLock())}));
+lines.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
+const arcsRaw=await eda.pcb_PrimitiveArc.getAll();
+if(!Array.isArray(arcsRaw)||arcsRaw.length>10000) throw new Error('RESULT_TOO_LARGE');
+const arcs=arcsRaw.map(r=>({primitiveId:r.getState_PrimitiveId(),net:String(r.getState_Net()??''),
+ layer:r.getState_Layer(),startX:r.getState_StartX(),startY:r.getState_StartY(),
+ endX:r.getState_EndX(),endY:r.getState_EndY(),arcAngle:r.getState_ArcAngle(),
+ width:r.getState_LineWidth(),locked:Boolean(r.getState_PrimitiveLock())}));
+arcs.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
+const viasRaw=await eda.pcb_PrimitiveVia.getAll();
+if(!Array.isArray(viasRaw)||viasRaw.length>10000) throw new Error('RESULT_TOO_LARGE');
+const vias=viasRaw.map(v=>({primitiveId:v.getState_PrimitiveId(),net:String(v.getState_Net()??''),
+ x:v.getState_X(),y:v.getState_Y(),diameter:v.getState_Diameter(),holeDiameter:v.getState_HoleDiameter(),
+ viaType:v.getState_ViaType(),locked:Boolean(v.getState_PrimitiveLock())}));
+vias.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
+const outlinesRaw=await eda.pcb_PrimitivePolyline.getAll(undefined,11);
+const outlines=(Array.isArray(outlinesRaw)?outlinesRaw:[]).map(pl=>{
+ const poly=pl.getState_Polygon();
+ return {primitiveId:pl.getState_PrimitiveId(),layer:pl.getState_Layer(),width:pl.getState_LineWidth(),
+  source:poly?.getSource?.()??null,points:poly?.discretize?.()??null};
+});
+outlines.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
+const netsRaw=await eda.pcb_Net.getAllNets();
+const nets=(Array.isArray(netsRaw)?netsRaw:[]).map(n=>({net:String(n.net??''),length:n.length??null}));
+nets.sort((u,v)=>u.net.localeCompare(v.net));
+const pcbNetlist=await eda.pcb_Net.getNetlist('JLCEDA');
+const finalFocus=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if(finalFocus?.uuid!==a.document_id||finalFocus?.parentProjectUuid!==a.project_id||finalFocus?.documentType!==3)
+ throw new Error('TARGET_MISMATCH');
+return {current,pcb:{uuid:pcb.uuid,name:pcb.name,parentBoardName:pcb.parentBoardName??null},
+ board:board?{uuid:board.uuid,name:board.name,schematicUuid:board.schematic?.uuid??null,schematicName:board.schematic?.name??null}:null,
+ origin,layers,components,freePads,lines,arcs,vias,outlines,nets,pcbNetlist};
+};
+"""
+PCB_SNAPSHOT = PCB_PREAMBLE + PCB_SNAPSHOT_FUNCTION + "return await readPcbSnapshot();"
+PCB_CHECK = PCB_PREAMBLE + """
+const ready=await eda.dmt_EditorControl.waitForDocumentReady(current.tabId,a.timeout_ms??10000);
+if(ready!==true) throw new Error('CANVAS_UNAVAILABLE');
+try{
+ const result=await eda.pcb_Drc.checkDetailed({includeGroups:true});
+ return {ok:true,result};
+}catch(err){
+ const msg=String(err?.message??err??'');
+ if(msg.includes('INCOMPLETE_RESULT')) return {ok:false,incomplete:true,message:msg};
+ throw err;
+}
+"""
+PCB_PROBE_WRITE = PCB_PREAMBLE + """
+return {methods:[typeof eda.pcb_PrimitiveComponent.modify,typeof eda.pcb_PrimitiveComponent.get,
+ typeof eda.pcb_PrimitiveComponent.getAll,typeof eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId,
+ typeof eda.pcb_Document.save,typeof eda.sch_SourceDocument.waitForPersistReady,
+ typeof eda.sch_SourceDocument.getPersistState,typeof eda.dmt_EditorControl.closeDocument,
+ typeof eda.dmt_EditorControl.openDocument,typeof eda.dmt_EditorControl.waitForDocumentReady],
+ sync:[typeof eda.pcb_Document.importChanges,typeof eda.pcb_Drc.checkDetailed],
+ board:board?{uuid:board.uuid,name:board.name,schematicUuid:board.schematic?.uuid??null}:null,
+ persist:await eda.sch_SourceDocument.getPersistState({projectId:a.project_id})};
+"""
+PCB_MOVE = PCB_PREAMBLE + PCB_SNAPSHOT_FUNCTION + """
+const canonical=v=>JSON.stringify(v,(_,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
+const before=await readPcbSnapshot();
+if(canonical(before)!==canonical(a.expected)) throw new Error('SOURCE_CHANGED: snapshot drift');
+const focus=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if(focus?.uuid!==a.document_id||focus?.parentProjectUuid!==a.project_id||focus?.documentType!==3) throw new Error('TARGET_MISMATCH');
+const comp=before.components.find(c=>c.primitiveId===a.component_id);
+if(!comp) throw new Error('TARGET_MISMATCH');
+if(comp.locked===true) throw new Error('LOCKED_COMPONENT: locked PCB component cannot be moved');
+if(comp.pins.some(p=>Array.isArray(p.connectedPrimitives)&&p.connectedPrimitives.length>0))
+ throw new Error('CONNECTED_COMPONENT: PCB component has connected copper primitives');
+const options={x:a.x,y:a.y};
+if(typeof a.rotation==='number') options.rotation=a.rotation;
+if(a.layer===1||a.layer===2) options.layer=a.layer;
+if(!Number.isFinite(a.expires_at_ms)||Date.now()>=a.expires_at_ms) throw new Error('STALE_PREVIEW');
+await eda.pcb_PrimitiveComponent.modify(a.component_id,options);
+const refreshed=await eda.pcb_PrimitiveComponent.get(a.component_id);
+if(!refreshed) throw new Error('PCB_READ_FAILED');
+return {ok:true,value:{primitiveId:refreshed.getState_PrimitiveId(),designator:String(refreshed.getState_Designator()??''),
+ x:refreshed.getState_X(),y:refreshed.getState_Y(),rotation:refreshed.getState_Rotation(),layer:refreshed.getState_Layer()}};
+"""
+PCB_SYNC = PCB_PREAMBLE + PCB_SNAPSHOT_FUNCTION + """
+const canonical=v=>JSON.stringify(v,(_,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
+const before=await readPcbSnapshot();
+if(canonical(before)!==canonical(a.expected)) throw new Error('SOURCE_CHANGED: snapshot drift');
+const focus=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if(focus?.uuid!==a.document_id||focus?.parentProjectUuid!==a.project_id||focus?.documentType!==3) throw new Error('TARGET_MISMATCH');
+if(!board?.schematic?.uuid || board.schematic.uuid!==a.schematic_uuid) throw new Error('TARGET_MISMATCH: associated schematic mismatch');
+if(!Number.isFinite(a.expires_at_ms)||Date.now()>=a.expires_at_ms) throw new Error('STALE_PREVIEW');
+const ok=await eda.pcb_Document.importChanges(a.schematic_uuid,true);
+if(ok!==true) throw new Error('PCB_SYNC_FAILED');
+const comps=await eda.pcb_PrimitiveComponent.getAll();
+const designators=(Array.isArray(comps)?comps:[]).map(c=>String(c.getState_Designator()??'')).sort();
+return {ok:true,value:{imported:true,componentCount:designators.length,designators}};
+"""
+PCB_PERSIST = PCB_PREAMBLE + """
+const saved=await eda.pcb_Document.save();
+if(saved!==true) throw new Error('PERSISTENCE_UNVERIFIED: save rejected');
+const persist=await eda.sch_SourceDocument.waitForPersistReady({projectId:a.project_id,timeoutMs:a.timeout_ms});
+if(persist?.ok!==true || persist.value?.notApplicable) throw new Error('PERSISTENCE_UNVERIFIED: disk barrier');
+const state=await eda.sch_SourceDocument.getPersistState({projectId:a.project_id});
+if(state?.ok!==true || state.value?.isFolder!==true || state.value?.pendingDocs?.length!==0 || state.value?.pendingManifest!==false)
+ throw new Error('PERSISTENCE_UNVERIFIED: pending disk writes');
+if(!(await eda.dmt_EditorControl.closeDocument(current.tabId))) throw new Error('PERSISTENCE_UNVERIFIED: close');
+const tab=await eda.dmt_EditorControl.openDocument(a.document_id);
+if(!tab||!(await eda.dmt_EditorControl.waitForDocumentReady(tab,a.timeout_ms))) throw new Error('PERSISTENCE_UNVERIFIED: reload');
+return {saved,persist:state.value,reloaded:true};
+"""
+
 
 def audited_descriptors(items: list[dict]) -> bool:
     if not isinstance(items, list) or len(items) != len(DESCRIPTORS):
@@ -192,8 +367,82 @@ def envelope(value):
                 raise EdaError("TARGET_MISMATCH", "Native current project/page no longer matches binding")
             if marker == "INVALID_ARGUMENT":
                 raise EdaError("INVALID_ARGUMENT", "Native invocation rejected invalid operation arguments")
+            if marker in {"LOCKED_COMPONENT", "CONNECTED_COMPONENT"}:
+                raise EdaError("UNSUPPORTED_CAPABILITY", message)
         raise EdaError("CHECK_ERROR", "Native execution failed; business result is unavailable")
     return value["value"]
+
+
+def mil_to_mm_decimal(value: float | int | str | Decimal) -> Decimal:
+    try:
+        raw = Decimal(str(value))
+        if not raw.is_finite():
+            raise ValueError("nonfinite")
+        with localcontext() as ctx:
+            ctx.prec = 28
+            return raw * MM_PER_MIL
+    except (DecimalException, ValueError, TypeError) as exc:
+        raise EdaError("INVALID_ARGUMENT", "Coordinate must be a finite number") from exc
+
+
+def mm_to_mil_decimal(value: float | int | str | Decimal) -> Decimal:
+    try:
+        raw = Decimal(str(value))
+        if not raw.is_finite():
+            raise ValueError("nonfinite")
+        with localcontext() as ctx:
+            ctx.prec = 28
+            return raw / MM_PER_MIL
+    except (DecimalException, ValueError, TypeError) as exc:
+        raise EdaError("INVALID_ARGUMENT", "Coordinate must be a finite number") from exc
+
+
+def format_decimal(value: Decimal, places: int = 6) -> str:
+    quant = Decimal(1).scaleb(-places)
+    rounded = value.quantize(quant)
+    if rounded == 0:
+        return "0"
+    text = format(rounded.normalize(), "f")
+    return "0" if text == "-0" else text
+
+
+def normalize_pcb_layer(layer) -> int:
+    if isinstance(layer, bool):
+        raise EdaError("INVALID_ARGUMENT", "PCB component layer must be 1/'top' or 2/'bottom'")
+    if layer in {1, "top"}:
+        return 1
+    if layer in {2, "bottom"}:
+        return 2
+    raise EdaError("INVALID_ARGUMENT", "PCB component layer must be 1/'top' or 2/'bottom'")
+
+
+def normalize_pcb_angle(angle: float) -> float:
+    if isinstance(angle, bool) or not isinstance(angle, (int, float)) or not math.isfinite(angle):
+        raise EdaError("INVALID_ARGUMENT", "PCB rotation must be a finite angle in degrees")
+    if abs(angle) >= 360:
+        raise EdaError("INVALID_ARGUMENT", "PCB rotation must be strictly between -360 and 360 degrees")
+    normalized = float(angle) % 360.0
+    return 0.0 if math.isclose(normalized, 360.0, abs_tol=1e-9) or math.isclose(normalized, 0.0, abs_tol=1e-9) else normalized
+
+
+def transform_pcb_pad(px: float, py: float, cx0: float, cy0: float, rot0: float, layer0: int,
+                      cx1: float, cy1: float, rot1: float, layer1: int) -> tuple[float, float]:
+    """Measured 4.1.128 PCB pad transform under move, CCW rotation, and Top<->Bottom flip.
+
+    Bottom placement mirrors local Y (ly -> -ly) prior to CCW rotation by `rotation`.
+    """
+    dx, dy = float(px) - float(cx0), float(py) - float(cy0)
+    r0 = math.radians(float(rot0))
+    c0, s0 = math.cos(r0), math.sin(r0)
+    ux = dx * c0 + dy * s0
+    uy = -dx * s0 + dy * c0
+    lx, ly = (ux, uy) if layer0 == 1 else (ux, -uy)
+    nx, ny = (lx, ly) if layer1 == 1 else (lx, -ly)
+    r1 = math.radians(float(rot1))
+    c1, s1 = math.cos(r1), math.sin(r1)
+    rx = nx * c1 - ny * s1
+    ry = nx * s1 + ny * c1
+    return float(cx1) + rx, float(cy1) + ry
 
 
 def transform_pin(px: float, py: float, x: float, y: float, rotation: int = 0, mirror: bool = False) -> tuple[float, float]:
@@ -258,6 +507,22 @@ def placement_eligibility(device: dict, geometry: dict) -> dict:
 
 def digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def pcb_snapshot_digest(snapshot: dict) -> str:
+    """Stable digest for live PCB snapshots.
+
+    Measured on 4.1.128: running pcb_Drc.checkDetailed lazily populates an
+    in-memory synthetic placeholder `UNIQUE<Designator>` on PCB components
+    whose Unique ID is empty (`""`) without editing disk or engineering data.
+    Canonicalizing that placeholder prevents false revision drift during DRC.
+    """
+    normalized = json.loads(json.dumps(snapshot, allow_nan=False))
+    for comp in normalized.get("components") or []:
+        des = comp.get("designator") or ""
+        if des and comp.get("uniqueId") == f"UNIQUE{des}":
+            comp["uniqueId"] = ""
+    return digest(normalized)
 
 
 def normalize_netlist(raw: str, target, components: list[dict]) -> list[dict]:

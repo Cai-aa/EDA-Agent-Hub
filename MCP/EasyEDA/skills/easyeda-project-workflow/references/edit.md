@@ -9,14 +9,21 @@ A local folder project must be inside the configured workspace.
    `place_component`, first call `easyeda_search_library` and
    `easyeda_inspect_library_device` in the same session to obtain verified
    `library_uuid`/`device_uuid` and `placement_eligibility.eligible == true`).
-2. Preview one certified schematic operation:
-   - `set_component_properties` (bounded business properties only; reserved fields immutable)
-   - `move_component` (unconnected single-part component only, x/y in 0.01-inch units)
-   - `place_component` (single-part electrical component from in-session library
-     readback, x/y in 0.01-inch units, rotation 0/90/180/270, optional mirror/designator/properties)
-   - `connect_pins` (same-page real pin endpoints by `component_id` + `pin` + optional
-     `unit`/`page`; never guess pin coordinates; optional `net`, `strategy` in
-     `auto|wire|net_label`, and orthogonal `waypoints` for `wire`)
+2. Preview one certified schematic or PCB operation:
+   - Schematic (`document_kind="SCH_PAGE"`):
+     - `set_component_properties` (bounded business properties only; reserved fields immutable)
+     - `move_component` (unconnected single-part component only, x/y in 0.01-inch units)
+     - `place_component` (single-part electrical component from in-session library
+       readback, x/y in 0.01-inch units, rotation 0/90/180/270, optional mirror/designator/properties)
+     - `connect_pins` (same-page real pin endpoints by `component_id` + `pin` + optional
+       `unit`/`page`; never guess pin coordinates; optional `net`, `strategy` in
+       `auto|wire|net_label`, and orthogonal `waypoints` for `wire`)
+   - PCB (`document_kind="PCB"`):
+     - `move_pcb_component` (unlocked, unconnected PCB component; `x`/`y` in `mil` or `mm`,
+       optional `rotation` degrees CCW, optional `layer` `1`/`2`/`"top"`/`"bottom"`;
+       refuses locked components, connected copper, and points outside closed board outline)
+     - `sync_schematic_to_pcb` (headless `pcb_Document.importChanges(schematicUuid, true)`;
+       requires a fresh disk-hash-verified `easyeda_query_schematic_nets` read first)
    Preserve returned preview_id, target_digest, base_revision, operations_hash,
    epoch, expiry and expected differences (including inherited-property
    materialization, expected placed pins/library import categories, or planned
@@ -36,10 +43,10 @@ A local folder project must be inside the configured workspace.
    Request a current review/Delta if engineering checks are needed; save verification
    itself does not certify DRC or manufacture.
 
-Connected movement, cross-page wiring, multi-part placement/wiring, merging
-conflicting existing nets, connecting to anonymous `$...` auto-nets, and all PCB
-writes remain UNSUPPORTED_CAPABILITY. Never use raw JS/GUI/shell or another
-transport as fallback.
+Connected movement (schematic or PCB with attached copper), locked PCB movement,
+cross-page wiring, multi-part placement/wiring, merging conflicting existing nets,
+connecting to anonymous `$...` auto-nets, and PCB copper routing/pour remain
+UNSUPPORTED_CAPABILITY. Never use raw JS/GUI/shell or another transport as fallback.
 
 Timeout/disconnection means OUTCOME_UNKNOWN, no automatic retry and a document
 server-wide write fence, including queued other-document requests and save/reload.

@@ -9,28 +9,31 @@
 
 ## 已上线与未覆盖边界
 
-- 19 个工具、2 个资源；精确绑定工程、会话、文档及 connection epoch。
+- 20 个工具、2 个资源；精确绑定工程、会话、文档及 connection epoch。
 - Windows **JLCEDA 4.1.128.eafc08c8** 真机校准：官方 CLI/MCP、原理图 Source 对象与
-  引脚几何、`eda.sch_Netlist` 权威网表、原生 DRC、库检索/回读及双工程隔离。
+  引脚几何、`eda.sch_Netlist` 权威网表、原生原理图 DRC、库检索/回读、**原生 PCB 只读**
+  （器件/焊盘/图层/板框/铜线过孔摘要、有界局部空间焊盘窗口
+  `easyeda_inspect_pcb_pad_neighborhood`、原生 `eda.pcb_Drc.checkDetailed` 与基线 Delta、
+  以及跨文档原理图-PCB 网表一致性核对）及双工程隔离。
   其他原生 profile 安全拒绝；旧 3.x 不启动，版本号不等于写入能力授权。
 - 真实文件夹工程的 `.eprj3` 是目录内的 **JSON 清单文件**；支持 `.esch2/.epcb2/.epan2/.ecfg`
   厂商头/对象载荷记录、DOCHEAD 分段、删除原子、键式 PAD_NET 身份及原理图单位。
   自有数组夹具兼容保留；未认证的位置数组/其他类型继续 opaque，**不宣称完整格式覆盖**。
-- 已上线 **四项原理图受控写入动作**（均走 preview → apply(confirm=true) → save →
-  落盘/画布双 Barrier → 受控关页重开 → fresh 回读与全工程原子核验，并在关闭整个编辑器
+- 已上线 **六项受控写入动作**（均走 preview → apply(confirm=true) → save →
+  落盘/就绪 Barrier → 受控关页重开 → fresh 回读与全工程原子核验，并在关闭整个编辑器
   会话重开后复核）：
-  - **set_component_properties**：单部件元件有界业务属性更新；
-  - **move_component**：有真实引脚的未连网单部件元件移动；
-  - **place_component**：基于同会话真实查库回读（`library_uuid` + `device_uuid`）的
-    单部件电气器件放置，校验真实符号引脚几何与碰撞，并在落盘核验时精确区分新放置
-    `COMPONENT`/子 `ATTR` 及按真实 `META.source` 溯源绑定的 `DEVICE`/`SYMBOL`/`FOOTPRINT`
-    工程库副本与计划外改动；
-  - **connect_pins**：基于 `SCH_SourcePin.getGeometry` 真实引脚端点的同页连线（严禁猜坐标），
-    支持防碰撞正交导线与网络标签引出短线策略，拦截跨页/多单元/网络冲突与歧义，并在
-    `save_and_verify` 中经官方 `eda.sch_Netlist`（`pinInfoMap`）验证真实电气连通且无计划外
-    网络或器件变更。
-- **已连网器件移动、跨页连线、多单元器件放置/连线、PCB 写入、Gateway、布线与制造**
-  仍为 `UNSUPPORTED_CAPABILITY`。
+  - 原理图四项：`set_component_properties`、`move_component`、`place_component`、
+    `connect_pins`；
+  - PCB 两项：
+    - **move_pcb_component**：仅允许未锁定且未连接铜皮走线/过孔的 PCB 封装移动、
+      显式旋转与顶/底层翻面，支持精确 Decimal `mil`/`mm` 单位转换、闭合板框范围守卫、
+      焊盘坐标预测及整工程 `.epcb2` 原子核验；
+    - **sync_schematic_to_pcb**：实测认证 `4.1.128` 无头无弹窗
+      `eda.pcb_Document.importChanges(schematicUuid, true)`，preview 展示与权威
+      `eda.sch_Netlist` 的逐器件/逐焊盘差异，落盘重载后核验 100% 器件与焊盘网络一致、
+      已有匹配封装位姿及铜皮/板框零破坏、以及 `.epcb2` 磁盘原子与库副本完整落盘。
+- **已连网/已连铜皮器件移动、已锁定 PCB 封装移动、跨页连线、多单元器件放置/连线、
+  PCB 走线/覆铜、Gateway 与制造导出** 仍为 `UNSUPPORTED_CAPABILITY`。
 
 权威连通性唯一来源是 `eda.sch_Netlist`；离线标签与几何不证明连通、NC 或 ERC/DRC 通过。
 Delta 审查区分历史、新增、已解决问题；截断、不可用或范围不匹配时保持 incomplete/unavailable。
@@ -80,6 +83,8 @@ $env:EASYEDA_MCP_NATIVE_MCP = "1"
    - 移动：`{"action":"move_component","component_id":"未连网图元ID","x":310,"y":110}`（原生 **0.01 inch** 单位）
    - 放置：`{"action":"place_component","library_uuid":"查库库ID","device_uuid":"查库器件ID","x":440,"y":220,"rotation":90,"designator":"SW1"}`
    - 连线：`{"action":"connect_pins","from_pin":{"component_id":"器件A","pin":"2"},"to_pin":{"component_id":"器件B","pin":"1"},"net":"NET_LINK"}`
+   - PCB 移动/旋转/翻面：`{"action":"move_pcb_component","component_id":"未锁定未连铜皮PCB器件ID","x":25.4,"y":25.4,"unit":"mm","rotation":90,"layer":"bottom"}`
+   - 原理图→PCB 同步：`{"action":"sync_schematic_to_pcb"}`（需先在原理图页采集权威 `easyeda_query_schematic_nets`）
 2. `easyeda_apply_change` 提交同一 binding、preview_id、target_digest、base_revision 及
    **严格布尔值 confirm=true**。写前重查 live 与全工程文件修订，验证目标/页/epoch/有效期/
    单次消费/操作 Hash，同工程文档的别名绑定共享串行锁。
