@@ -16,12 +16,21 @@
 - 真实文件夹工程的 `.eprj3` 是目录内的 **JSON 清单文件**；支持 `.esch2/.epcb2/.epan2/.ecfg`
   厂商头/对象载荷记录、DOCHEAD 分段、删除原子、键式 PAD_NET 身份及原理图单位。
   自有数组夹具兼容保留；未认证的位置数组/其他类型继续 opaque，**不宣称完整格式覆盖**。
-- 已上线 **set_component_properties** 与 **有真实引脚的未连网单部件 move_component**：
-  preview → apply(confirm=true) → save → 落盘/画布双 Barrier → 受控关页重开 → fresh
-  回读与全工程原子核验；可丢弃双工程上实测通过，并在关闭整个会话重开后复核。
-- **place_component、connect_pins、已连网器件移动、PCB 写入、Gateway、布线与制造**
-  仍为 `UNSUPPORTED_CAPABILITY`。原生确有放置/导线 API，但本适配器尚未完成其真实
-  引脚—焊盘映射及全量增量原子计划认证，不能把 API 存在伪称为闭环上线。
+- 已上线 **四项原理图受控写入动作**（均走 preview → apply(confirm=true) → save →
+  落盘/画布双 Barrier → 受控关页重开 → fresh 回读与全工程原子核验，并在关闭整个编辑器
+  会话重开后复核）：
+  - **set_component_properties**：单部件元件有界业务属性更新；
+  - **move_component**：有真实引脚的未连网单部件元件移动；
+  - **place_component**：基于同会话真实查库回读（`library_uuid` + `device_uuid`）的
+    单部件电气器件放置，校验真实符号引脚几何与碰撞，并在落盘核验时精确区分新放置
+    `COMPONENT`/子 `ATTR` 及按真实 `META.source` 溯源绑定的 `DEVICE`/`SYMBOL`/`FOOTPRINT`
+    工程库副本与计划外改动；
+  - **connect_pins**：基于 `SCH_SourcePin.getGeometry` 真实引脚端点的同页连线（严禁猜坐标），
+    支持防碰撞正交导线与网络标签引出短线策略，拦截跨页/多单元/网络冲突与歧义，并在
+    `save_and_verify` 中经官方 `eda.sch_Netlist`（`pinInfoMap`）验证真实电气连通且无计划外
+    网络或器件变更。
+- **已连网器件移动、跨页连线、多单元器件放置/连线、PCB 写入、Gateway、布线与制造**
+  仍为 `UNSUPPORTED_CAPABILITY`。
 
 权威连通性唯一来源是 `eda.sch_Netlist`；离线标签与几何不证明连通、NC 或 ERC/DRC 通过。
 Delta 审查区分历史、新增、已解决问题；截断、不可用或范围不匹配时保持 incomplete/unavailable。
@@ -66,8 +75,11 @@ $env:EASYEDA_MCP_NATIVE_MCP = "1"
 
 1. `easyeda_preview_change(binding_id, operation)` 生成 preview_id、target_digest、
    base_revision、完整操作 Hash、epoch、预期差异及五分钟有效期，不修改工程。
-   属性示例：`{"action":"set_component_properties","component_id":"真实图元ID","properties":{"Value":"12k"}}`。
-   move 的 x/y 为原理图原生 **0.01 inch** 单位。
+   支持四项操作：
+   - 属性：`{"action":"set_component_properties","component_id":"真实图元ID","properties":{"Value":"12k"}}`
+   - 移动：`{"action":"move_component","component_id":"未连网图元ID","x":310,"y":110}`（原生 **0.01 inch** 单位）
+   - 放置：`{"action":"place_component","library_uuid":"查库库ID","device_uuid":"查库器件ID","x":440,"y":220,"rotation":90,"designator":"SW1"}`
+   - 连线：`{"action":"connect_pins","from_pin":{"component_id":"器件A","pin":"2"},"to_pin":{"component_id":"器件B","pin":"1"},"net":"NET_LINK"}`
 2. `easyeda_apply_change` 提交同一 binding、preview_id、target_digest、base_revision 及
    **严格布尔值 confirm=true**。写前重查 live 与全工程文件修订，验证目标/页/epoch/有效期/
    单次消费/操作 Hash，同工程文档的别名绑定共享串行锁。

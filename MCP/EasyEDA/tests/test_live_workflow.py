@@ -19,7 +19,6 @@ from easyeda_agent_mcp.persistence import ChangeManager, ChangeOperation
 from easyeda_agent_mcp.project import manifest
 from easyeda_agent_mcp.session import Sessions
 from easyeda_agent_mcp.settings import Settings
-from easyeda_agent_mcp.transports.native_cli import run_bounded
 
 pytestmark = pytest.mark.skipif(os.getenv("EASYEDA_MCP_LIVE_TEST") != "1", reason="Explicit real EDA opt-in required")
 PAGE = "ddcf83cb7d00c693"
@@ -106,17 +105,47 @@ def test_live_two_projects_write_and_reopen(monkeypatch):
             assert library.get("devices"), library
             device = await server.easyeda_inspect_library_device(binding_id=ba, device_id=library["devices"][0]["uuid"])
             assert device.get("device") and device.get("geometry"), device
-            assert device["placement_pin_map"] == "unverified"
+            assert device["placement_pin_map"] == "symbol_geometry_verified"
+            assert device["placement_eligibility"]["eligible"] is True
+
+            # Search a brand-new device NOT yet in the fixture to exercise full SYMBOL/FOOTPRINT/DEVICE import.
+            new_lib = await server.easyeda_search_library(binding_id=ba, query="C1525", limit=3)
+            assert new_lib.get("devices"), new_lib
+            new_dev_item = new_lib["devices"][0]
+            new_dev_info = await server.easyeda_inspect_library_device(binding_id=ba, device_id=new_dev_item["uuid"])
+            assert new_dev_info["placement_eligibility"]["eligible"] is True
             assert manifest(alpha, config) == before_a and manifest(beta, config) == before_b
             print("LIVE readonly_hashes_unchanged=true dual_project_binding_isolated=true official_netlist_review=true")
 
             async def preview(op):
                 result = await server.easyeda_preview_change(binding_id=ba, operation=ChangeOperation(**op))
                 assert "preview_id" in result, result
-                return {k: result[k] for k in ("preview_id", "target_digest", "base_revision")}
+                return result
+
+            # Negative cases for place_component and connect_pins BEFORE any mutation.
+            bad_dev = await server.easyeda_preview_change(binding_id=ba, operation=ChangeOperation(
+                action="place_component", library_uuid=new_dev_item["libraryUuid"],
+                device_uuid="nonexistent-device-uuid", x=440, y=220))
+            assert bad_dev["error"]["code"] == "TARGET_MISMATCH"
+            bad_lib = await server.easyeda_preview_change(binding_id=ba, operation=ChangeOperation(
+                action="place_component", library_uuid="wrong-library-uuid",
+                device_uuid=new_dev_item["uuid"], x=440, y=220))
+            assert bad_lib["error"]["code"] == "TARGET_MISMATCH"
+            bad_pin = await server.easyeda_preview_change(binding_id=ba, operation=ChangeOperation(
+                action="connect_pins",
+                from_pin={"component_id": COMPONENT, "pin": "99"},
+                to_pin={"component_id": MOVABLE, "pin": "1"}))
+            assert bad_pin["error"]["code"] == "TARGET_MISMATCH"
+            bad_cross = await server.easyeda_preview_change(binding_id=ba, operation=ChangeOperation(
+                action="connect_pins",
+                from_pin={"component_id": COMPONENT, "pin": "1", "page": PAGE},
+                to_pin={"component_id": MOVABLE, "pin": "1", "page": "other-page"}))
+            assert bad_cross["error"]["code"] == "UNSUPPORTED_CAPABILITY"
+            assert manifest(alpha, config) == before_a
 
             op = {"action": "set_component_properties", "component_id": COMPONENT, "properties": {"Value": "15k"}}
-            request = await preview(op)
+            preview_data = await preview(op)
+            request = {k: preview_data[k] for k in ("preview_id", "target_digest", "base_revision")}
             assert manifest(alpha, config) == before_a  # preview never writes
             missing = await server.easyeda_apply_change(binding_id=ba, **request)
             assert missing["error"]["code"] == "CONFIRMATION_REQUIRED"
@@ -132,23 +161,110 @@ def test_live_two_projects_write_and_reopen(monkeypatch):
             focus(sid_a, PAGE)
             # A separately previewed/confirmed real Source update invalidates
             # the older preview; this is not merely a changed marker file.
-            drift_request = await preview({"action": "set_component_properties", "component_id": COMPONENT,
-                                           "properties": {"Value": "14k"}})
+            drift_prev = await preview({"action": "set_component_properties", "component_id": COMPONENT,
+                                        "properties": {"Value": "14k"}})
+            drift_request = {k: drift_prev[k] for k in ("preview_id", "target_digest", "base_revision")}
             drift_applied = await server.easyeda_apply_change(binding_id=ba, **drift_request, confirm=True)
             assert drift_applied.get("execution_status") == "executed", drift_applied
             drift_saved = await server.easyeda_save_and_verify(binding_id=ba, **drift_request, confirm=True)
             assert drift_saved.get("persistence_status") == "verified", drift_saved
             stale = await server.easyeda_apply_change(binding_id=ba, **request, confirm=True)
             assert stale["error"]["code"] == "SOURCE_CHANGED"
-            print("LIVE rejected_missing_confirm=true rejected_read_only=true rejected_other_project=true rejected_page_switch=true rejected_revision_drift=true")
+            print("LIVE rejected_bad_device_pin=true rejected_missing_confirm=true rejected_read_only=true rejected_other_project=true rejected_page_switch=true rejected_revision_drift=true")
 
             for operation in (op, {"action": "move_component", "component_id": MOVABLE, "x": 310, "y": 110}):
-                request = await preview(operation)
-                result = await server.easyeda_apply_change(binding_id=ba, **request, confirm=True)
+                prev = await preview(operation)
+                req = {k: prev[k] for k in ("preview_id", "target_digest", "base_revision")}
+                result = await server.easyeda_apply_change(binding_id=ba, **req, confirm=True)
                 assert result.get("execution_status") == "executed", result
-                verified = await server.easyeda_save_and_verify(binding_id=ba, **request, confirm=True)
+                verified = await server.easyeda_save_and_verify(binding_id=ba, **req, confirm=True)
                 assert verified.get("persistence_status") == "verified", verified
                 print("LIVE", operation["action"], "preview_apply_save_barriers_reload_fresh_verified=true")
+
+            # 1. place_component (brand-new device importing SYMBOL/FOOTPRINT/DEVICE into P1.esch2)
+            place_op = {
+                "action": "place_component",
+                "library_uuid": new_dev_item["libraryUuid"],
+                "device_uuid": new_dev_item["uuid"],
+                "x": 440,
+                "y": 220,
+                "rotation": 90,
+                "mirror": False,
+                "designator": "SW1",
+                "properties": {"Value": "LIVE_SW"},
+            }
+            place_prev = await preview(place_op)
+            assert place_prev["source_modified"] is False
+            assert len(place_prev["expected_difference"]["expected_pins"]) == len(new_dev_info["geometry"]["pins"])
+            place_req = {k: place_prev[k] for k in ("preview_id", "target_digest", "base_revision")}
+            place_applied = await server.easyeda_apply_change(binding_id=ba, **place_req, confirm=True)
+            assert place_applied.get("execution_status") == "executed", place_applied
+            place_saved = await server.easyeda_save_and_verify(binding_id=ba, **place_req, confirm=True)
+            assert place_saved.get("persistence_status") == "verified", place_saved
+            placed_info = place_saved["placed_component"]
+            placed_id = placed_info["primitive_id"]
+            assert placed_info["designator"] == "SW1"
+            assert (placed_info["x"], placed_info["y"], placed_info["rotation"]) == (440, 220, 90)
+            assert len(placed_info["imported_library_scopes"]) == 3  # DEVICE + SYMBOL + FOOTPRINT
+            print("LIVE place_component preview_apply_save_barriers_reload_fresh_verified=true")
+
+            # Read real pin endpoints of the newly placed component.
+            placed_pins = await server.easyeda_inspect_pins(binding_id=ba, component_id=placed_id)
+            assert len(placed_pins["pins"]) == len(new_dev_info["geometry"]["pins"])
+
+            # Capture baseline DRC review before wiring for Delta comparison.
+            nets_before_wire = await server.easyeda_query_schematic_nets(binding_id=ba)
+            baseline_mcp = [PinExpectation(**p) for p in nets_before_wire["endpoints"] if p["net"] == "MCP_TEST"]
+            baseline_review = await server.easyeda_review_design(binding_id=ba, expectations=baseline_mcp)
+
+            # 2a. connect_pins via direct orthogonal wire (two unconnected pins -> NET_SW_LINK)
+            wire_op = {
+                "action": "connect_pins",
+                "from_pin": {"component_id": MOVABLE, "pin": "2", "page": PAGE},
+                "to_pin": {"component_id": placed_id, "pin": "1", "page": PAGE},
+                "net": "NET_SW_LINK",
+                "strategy": "wire",
+            }
+            wire_prev = await preview(wire_op)
+            assert wire_prev["expected_difference"]["strategy"] == "wire"
+            wire_req = {k: wire_prev[k] for k in ("preview_id", "target_digest", "base_revision")}
+            wire_applied = await server.easyeda_apply_change(binding_id=ba, **wire_req, confirm=True)
+            assert wire_applied.get("execution_status") == "executed", wire_applied
+            wire_saved = await server.easyeda_save_and_verify(binding_id=ba, **wire_req, confirm=True)
+            assert wire_saved.get("persistence_status") == "verified", wire_saved
+            assert wire_saved["connectivity_verified"]["authoritative"] is True
+            assert wire_saved["connectivity_verified"]["net"] == "NET_SW_LINK"
+
+            # 2b. connect_pins joining existing named net MCP_TEST via net_label stub
+            join_op = {
+                "action": "connect_pins",
+                "from_pin": {"component_id": COMPONENT, "pin": "2"},
+                "to_pin": {"component_id": placed_id, "pin": "2"},
+            }
+            join_prev = await preview(join_op)
+            assert join_prev["expected_difference"]["strategy"] == "net_label"
+            assert join_prev["expected_difference"]["planned_net"] == "MCP_TEST"
+            join_req = {k: join_prev[k] for k in ("preview_id", "target_digest", "base_revision")}
+            join_applied = await server.easyeda_apply_change(binding_id=ba, **join_req, confirm=True)
+            assert join_applied.get("execution_status") == "executed", join_applied
+            join_saved = await server.easyeda_save_and_verify(binding_id=ba, **join_req, confirm=True)
+            assert join_saved.get("persistence_status") == "verified", join_saved
+            assert join_saved["connectivity_verified"]["net"] == "MCP_TEST"
+            print("LIVE connect_pins wire_and_net_label_netlist_verified=true")
+
+            # Verify authoritative SCH_Netlist and baseline Delta DRC review (no introduced errors).
+            nets_after = await server.easyeda_query_schematic_nets(binding_id=ba)
+            by_comp_pin = {(e["component"], e["pin"]): e["net"] for e in nets_after["endpoints"]}
+            assert by_comp_pin[(MOVABLE, "2")] == "NET_SW_LINK"
+            assert by_comp_pin[(placed_id, "1")] == "NET_SW_LINK"
+            assert by_comp_pin[(COMPONENT, "2")] == "MCP_TEST"
+            assert by_comp_pin[(placed_id, "2")] == "MCP_TEST"
+            delta_after = await server.easyeda_review_design(binding_id=ba, expectations=baseline_mcp, baseline=baseline_review)
+            assert all(r["status"] == "matched" for r in delta_after["results"])
+            assert delta_after["delta"]["status"] == "complete"
+            assert delta_after["delta"]["introduced"] == []
+            assert len(delta_after["delta"]["resolved"]) >= 3  # R3.2, SW1.1, SW1.2 no longer floating
+
             assert manifest(beta, config) == before_b
             # Close and reopen the *editor session*, not just the document tab.
             cli("session", "close", "--session", sid_a, "--destroy", "true")
@@ -161,6 +277,15 @@ def test_live_two_projects_write_and_reopen(monkeypatch):
             values = {c["primitiveId"]: c for c in read["entities"]}
             assert values[COMPONENT]["properties"]["Value"] == "15k"
             assert (values[MOVABLE]["x"], values[MOVABLE]["y"]) == (310, 110)
+            assert placed_id in values
+            assert values[placed_id]["designator"] == "SW1"
+            assert values[placed_id]["properties"]["Value"] == "LIVE_SW"
+            assert (values[placed_id]["x"], values[placed_id]["y"], values[placed_id]["rotation"]) == (440, 220, 90)
+            reopened_nets = await server.easyeda_query_schematic_nets(binding_id=reopened["binding_id"])
+            reopened_map = {(e["component"], e["pin"]): e["net"] for e in reopened_nets["endpoints"]}
+            assert reopened_map[(MOVABLE, "2")] == "NET_SW_LINK"
+            assert reopened_map[(placed_id, "1")] == "NET_SW_LINK"
+            assert reopened_map[(placed_id, "2")] == "MCP_TEST"
             print("LIVE full_session_close_reopen_verified=true untouched_beta_hashes=true")
         finally:
             await s.native.close()
@@ -243,6 +368,43 @@ def test_live_outer_stdio_native_writes_and_reopen():
                     assert applied["persistence_status"] == "unverified"
                     saved = await call("easyeda_save_and_verify", **request)
                     assert saved["persistence_status"] == "verified"
+
+                # Full place_component + connect_pins over outer stdio MCP ClientSession
+                lib_res = await call("easyeda_search_library", **bound, query="C25744", limit=3)
+                dev_item = lib_res["devices"][0]
+                dev_info = await call("easyeda_inspect_library_device", **bound, device_id=dev_item["uuid"])
+                assert dev_info["placement_eligibility"]["eligible"] is True
+                place_prev = await call("easyeda_preview_change", **bound, operation={
+                    "action": "place_component",
+                    "library_uuid": dev_item["libraryUuid"],
+                    "device_uuid": dev_item["uuid"],
+                    "x": 420,
+                    "y": 120,
+                    "designator": "R4",
+                    "properties": {"Value": "4.7k"},
+                })
+                place_req = {**bound, **{k: place_prev[k] for k in ("preview_id", "target_digest", "base_revision")}, "confirm": True}
+                place_app = await call("easyeda_apply_change", **place_req)
+                assert place_app["persistence_status"] == "unverified"
+                place_saved = await call("easyeda_save_and_verify", **place_req)
+                assert place_saved["persistence_status"] == "verified"
+                placed_id = place_saved["placed_component"]["primitive_id"]
+
+                r4_pins = await call("easyeda_inspect_pins", **bound, component_id=placed_id)
+                assert len(r4_pins["pins"]) == 2
+                connect_prev = await call("easyeda_preview_change", **bound, operation={
+                    "action": "connect_pins",
+                    "from_pin": {"component_id": MOVABLE, "pin": "2"},
+                    "to_pin": {"component_id": placed_id, "pin": "1"},
+                    "net": "STDIO_NET",
+                })
+                connect_req = {**bound, **{k: connect_prev[k] for k in ("preview_id", "target_digest", "base_revision")}, "confirm": True}
+                connect_app = await call("easyeda_apply_change", **connect_req)
+                assert connect_app["persistence_status"] == "unverified"
+                connect_saved = await call("easyeda_save_and_verify", **connect_req)
+                assert connect_saved["persistence_status"] == "verified"
+                assert connect_saved["connectivity_verified"]["net"] == "STDIO_NET"
+
                 cli("session", "close", "--session", sid, "--destroy", "true")
                 sid = cli("open", "--path", str(project), "--headless", "true")["sessionId"]
                 focus(sid)
@@ -253,7 +415,15 @@ def test_live_outer_stdio_native_writes_and_reopen():
                 components = {c["primitiveId"]: c for c in document["entities"]}
                 assert components[COMPONENT]["properties"]["Value"] == "18k"
                 assert (components[MOVABLE]["x"], components[MOVABLE]["y"]) == (320, 120)
-        print("LIVE_STDIO native_netlist_review=true two_confirmed_actions_persisted=true full_session_reopen=true")
+                assert placed_id in components
+                assert components[placed_id]["designator"] == "R4"
+                assert components[placed_id]["properties"]["Value"] == "4.7k"
+                assert (components[placed_id]["x"], components[placed_id]["y"]) == (420, 120)
+                reopened_nets = await call("easyeda_query_schematic_nets", binding_id=binding["binding_id"])
+                reopened_map = {(e["component"], e["pin"]): e["net"] for e in reopened_nets["endpoints"]}
+                assert reopened_map[(MOVABLE, "2")] == "STDIO_NET"
+                assert reopened_map[(placed_id, "1")] == "STDIO_NET"
+        print("LIVE_STDIO native_netlist_review=true four_confirmed_actions_persisted=true full_session_reopen=true")
     with tempfile.TemporaryDirectory(prefix="easyeda-mcp-live-test-") as directory:
         root = Path(directory)
         project = root / "stdio.eprj3"

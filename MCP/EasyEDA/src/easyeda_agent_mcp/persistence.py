@@ -1,7 +1,8 @@
-"""V1 two-phase policy and fail-closed persistence verification.
+"""Controlled two-phase write policy and fail-closed persistence verification.
 
-No arbitrary operation/template enters this module. Two measured schematic
-updates are supported; placement and pin wiring remain explicit capability gaps.
+No arbitrary operation/template enters this module. Four measured 4.1.128
+schematic actions are supported behind explicit controlled_write + confirm=true:
+set_component_properties, move_component, place_component, and connect_pins.
 """
 from __future__ import annotations
 
@@ -9,28 +10,83 @@ import asyncio
 import copy
 import hashlib
 import json
+import math
+import re
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Literal
-from pydantic import Field, field_validator
+from pydantic import Field, StrictBool, field_validator
 from .models import EdaError, StrictModel, Target
 from .operations import guard
 from .project import manifest, project_path
 from .eprj3.records import read_records, _pairs, check_depth
-from .transports.native128 import digest, normalize_netlist
+from .transports.native128 import digest, normalize_netlist, placement_eligibility, transform_pin
 
 RESERVED = {"Symbol", "SymbolName", "Symbols", "Device", "DeviceName", "Devices", "Footprint",
             "FootprintName", "Footprints", "Unique ID", "Designator", "Reuse Block", "Group ID", "Channel ID", "Multi-Part Group"}
+DESIGNATOR_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+NET_NAME_RE = re.compile(r"^[A-Za-z0-9_+\-][A-Za-z0-9_+\-./:#]{0,127}$")
+SIDE_VECTORS = {"left": (-1.0, 0.0), "right": (1.0, 0.0), "top": (0.0, 1.0), "bottom": (0.0, -1.0)}
+ALLOWED_ACTION_FIELDS = {
+    "set_component_properties": {"action", "component_id", "properties"},
+    "move_component": {"action", "component_id", "x", "y"},
+    "place_component": {"action", "library_uuid", "device_uuid", "x", "y", "rotation", "mirror", "designator", "properties"},
+    "connect_pins": {"action", "from_pin", "to_pin", "net", "strategy", "waypoints"},
+}
+
+
+class PinRef(StrictModel):
+    component_id: str = Field(min_length=1, max_length=512)
+    pin: str = Field(min_length=1, max_length=128)
+    unit: str | None = Field(default=None, min_length=1, max_length=128)
+    page: str | None = Field(default=None, min_length=1, max_length=512)
 
 
 class ChangeOperation(StrictModel):
     action: Literal["set_component_properties", "move_component", "place_component", "connect_pins"]
-    component_id: str = Field(min_length=1, max_length=512)
+    component_id: str | None = Field(default=None, min_length=1, max_length=512)
     properties: dict[str, str] | None = None
     x: float | None = Field(default=None, strict=True)
     y: float | None = Field(default=None, strict=True)
+    library_uuid: str | None = Field(default=None, min_length=1, max_length=512)
+    device_uuid: str | None = Field(default=None, min_length=1, max_length=512)
+    rotation: Literal[0, 90, 180, 270] | None = None
+    mirror: StrictBool | None = None
+    designator: str | None = Field(default=None, min_length=1, max_length=64)
+    from_pin: PinRef | None = None
+    to_pin: PinRef | None = None
+    net: str | None = Field(default=None, min_length=1, max_length=128)
+    strategy: Literal["auto", "wire", "net_label"] | None = None
+    waypoints: list[tuple[float, float]] | None = None
+
+    @field_validator("rotation", mode="before")
+    @classmethod
+    def strict_rotation(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Rotation must be an integer 0, 90, 180, or 270")
+        return value
+
+    @field_validator("waypoints", mode="before")
+    @classmethod
+    def strict_waypoints(cls, value):
+        if value is None:
+            return value
+        if not isinstance(value, list) or len(value) > 16:
+            raise ValueError("Waypoints must be a list of at most 16 coordinate pairs")
+        checked = []
+        for item in value:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError("Each waypoint must be a [x, y] pair")
+            px, py = item
+            if (isinstance(px, bool) or isinstance(py, bool)
+                    or not isinstance(px, (int, float)) or not isinstance(py, (int, float))
+                    or not math.isfinite(px) or not math.isfinite(py)
+                    or abs(px) > 1_000_000 or abs(py) > 1_000_000):
+                raise ValueError("Waypoint coordinates must be bounded finite numbers")
+            checked.append((float(px), float(py)))
+        return checked
 
 
 class ChangePreview(StrictModel):
@@ -72,6 +128,174 @@ class Plan:
     deadline: float
     state: str = "previewed"
     applied_snapshot: dict | None = None
+    meta: dict = field(default_factory=dict)
+    meta_hash: str = ""
+    applied_result: dict | None = None
+
+
+def _close(a: float, b: float) -> bool:
+    return math.isclose(float(a), float(b), rel_tol=0.0, abs_tol=1e-6)
+
+
+def _pt_close(p: tuple[float, float], q: tuple[float, float]) -> bool:
+    return _close(p[0], q[0]) and _close(p[1], q[1])
+
+
+def _point_on_orth_segment(pt: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> bool:
+    px, py = pt
+    ax, ay = a
+    bx, by = b
+    if _close(ax, bx):
+        return _close(px, ax) and min(ay, by) - 1e-6 <= py <= max(ay, by) + 1e-6
+    if _close(ay, by):
+        return _close(py, ay) and min(ax, bx) - 1e-6 <= px <= max(ax, bx) + 1e-6
+    return False
+
+
+def _segments_overlap_collinear(a1: tuple[float, float], a2: tuple[float, float],
+                                b1: tuple[float, float], b2: tuple[float, float]) -> bool:
+    if _close(a1[0], a2[0]) and _close(b1[0], b2[0]) and _close(a1[0], b1[0]):
+        lo = max(min(a1[1], a2[1]), min(b1[1], b2[1]))
+        hi = min(max(a1[1], a2[1]), max(b1[1], b2[1]))
+        return hi - lo > 1e-6
+    if _close(a1[1], a2[1]) and _close(b1[1], b2[1]) and _close(a1[1], b1[1]):
+        lo = max(min(a1[0], a2[0]), min(b1[0], b2[0]))
+        hi = min(max(a1[0], a2[0]), max(b1[0], b2[0]))
+        return hi - lo > 1e-6
+    return False
+
+
+def _simplify_orthogonal(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    cleaned: list[tuple[float, float]] = []
+    for pt in points:
+        if not cleaned or not _pt_close(cleaned[-1], pt):
+            cleaned.append((float(pt[0]), float(pt[1])))
+    if len(cleaned) < 2:
+        raise EdaError("INVALID_ARGUMENT", "Wire route must contain at least two distinct endpoints")
+    for a, b in zip(cleaned, cleaned[1:]):
+        horizontal = _close(a[1], b[1])
+        vertical = _close(a[0], b[0])
+        if horizontal == vertical:
+            raise EdaError("INVALID_ARGUMENT", "Wire segments must be strictly horizontal or vertical")
+    out = [cleaned[0]]
+    for idx in range(1, len(cleaned) - 1):
+        prev, cur, nxt = out[-1], cleaned[idx], cleaned[idx + 1]
+        same_x = _close(prev[0], cur[0]) and _close(cur[0], nxt[0])
+        same_y = _close(prev[1], cur[1]) and _close(cur[1], nxt[1])
+        if same_x or same_y:
+            # Reject fold-back (reversing onto the previous segment).
+            if same_x and (cur[1] - prev[1]) * (nxt[1] - cur[1]) < 0:
+                raise EdaError("INVALID_ARGUMENT", "Wire route folds back onto itself")
+            if same_y and (cur[0] - prev[0]) * (nxt[0] - cur[0]) < 0:
+                raise EdaError("INVALID_ARGUMENT", "Wire route folds back onto itself")
+            continue
+        out.append(cur)
+    out.append(cleaned[-1])
+    if len(out) < 2 or _pt_close(out[0], out[-1]):
+        raise EdaError("INVALID_ARGUMENT", "Wire route degenerated to zero length")
+    return out
+
+
+def _route_collision_reason(points: list[tuple[float, float]], other_pins: list[tuple[float, float]],
+                            existing_segments: list[tuple[tuple[float, float], tuple[float, float]]],
+                            allowed_endpoints: list[tuple[float, float]]) -> str | None:
+    segments = list(zip(points, points[1:]))
+    for i, (a, b) in enumerate(segments):
+        for pin in other_pins:
+            if _point_on_orth_segment(pin, a, b):
+                return "Route passes through another component pin"
+        for ea, eb in existing_segments:
+            if _segments_overlap_collinear(a, b, ea, eb):
+                return "Route overlaps an existing wire segment"
+        for j in range(i + 1, len(segments)):
+            c, d = segments[j]
+            if _segments_overlap_collinear(a, b, c, d):
+                return "Route overlaps itself"
+    for vertex in points:
+        if any(_pt_close(vertex, allowed) for allowed in allowed_endpoints):
+            continue
+        for ea, eb in existing_segments:
+            if _point_on_orth_segment(vertex, ea, eb):
+                return "Route vertex touches an existing wire"
+    return None
+
+
+def _side_offset(pin: dict, distance: float) -> tuple[float, float] | None:
+    vec = SIDE_VECTORS.get(pin.get("side"))
+    if vec is None:
+        return None
+    return float(pin["x"]) + vec[0] * distance, float(pin["y"]) + vec[1] * distance
+
+
+def _plan_orthogonal_wire(pin_a: dict, pin_b: dict, other_pins: list[tuple[float, float]],
+                          existing_segments: list[tuple[tuple[float, float], tuple[float, float]]],
+                          waypoints: list[tuple[float, float]] | None = None) -> list[list[float]] | None:
+    p1 = (float(pin_a["x"]), float(pin_a["y"]))
+    p2 = (float(pin_b["x"]), float(pin_b["y"]))
+    allowed = [p1, p2]
+    if waypoints is not None:
+        route = _simplify_orthogonal([p1, *waypoints, p2])
+        reason = _route_collision_reason(route, other_pins, existing_segments, allowed)
+        if reason:
+            raise EdaError("UNSUPPORTED_CAPABILITY", f"Explicit wire waypoints are unsafe: {reason}")
+        return [[pt[0], pt[1]] for pt in route]
+
+    candidates: list[list[tuple[float, float]]] = []
+    if _close(p1[0], p2[0]) or _close(p1[1], p2[1]):
+        candidates.append([p1, p2])
+    candidates.append([p1, (p2[0], p1[1]), p2])
+    candidates.append([p1, (p1[0], p2[1]), p2])
+    mid_x = round((p1[0] + p2[0]) / 2.0, 4)
+    mid_y = round((p1[1] + p2[1]) / 2.0, 4)
+    candidates.extend([
+        [p1, (mid_x, p1[1]), (mid_x, p2[1]), p2],
+        [p1, (p1[0], mid_y), (p2[0], mid_y), p2],
+    ])
+    for d in (20.0, 40.0, 60.0):
+        s1 = _side_offset(pin_a, d)
+        s2 = _side_offset(pin_b, d)
+        if s1 and s2:
+            candidates.extend([
+                [p1, s1, (s2[0], s1[1]), s2, p2],
+                [p1, s1, (s1[0], s2[1]), s2, p2],
+            ])
+        for offset in (d, -d):
+            y_bar = (max(p1[1], p2[1]) + offset) if offset > 0 else (min(p1[1], p2[1]) + offset)
+            x_bar = (max(p1[0], p2[0]) + offset) if offset > 0 else (min(p1[0], p2[0]) + offset)
+            candidates.append([p1, (p1[0], y_bar), (p2[0], y_bar), p2])
+            candidates.append([p1, (x_bar, p1[1]), (x_bar, p2[1]), p2])
+    for raw in candidates:
+        try:
+            route = _simplify_orthogonal(raw)
+        except EdaError:
+            continue
+        if _route_collision_reason(route, other_pins, existing_segments, allowed) is None:
+            return [[pt[0], pt[1]] for pt in route]
+    return None
+
+
+def _plan_stub_wire(pin: dict, other_pins: list[tuple[float, float]],
+                    existing_segments: list[tuple[tuple[float, float], tuple[float, float]]]) -> list[list[float]] | None:
+    p = (float(pin["x"]), float(pin["y"]))
+    for dist in (20.0, 30.0, 10.0):
+        end = _side_offset(pin, dist)
+        if end is None:
+            return None
+        route = [p, end]
+        if _route_collision_reason(route, other_pins, existing_segments, [p]) is None:
+            return [[p[0], p[1]], [end[0], end[1]]]
+    return None
+
+
+def _validate_business_properties(props: dict[str, str] | None, *, required: bool) -> None:
+    if props is None:
+        if required:
+            raise EdaError("INVALID_ARGUMENT", "Provide 1-50 bounded business properties; reserved bindings/designator are immutable")
+        return
+    if (not props or len(props) > 50
+            or any(not k or len(k) > 100 or len(v) > 4000 or k.startswith("@") or k in RESERVED
+                   or k in {"__proto__", "constructor", "prototype"} for k, v in props.items())):
+        raise EdaError("INVALID_ARGUMENT", "Provide 1-50 bounded business properties; reserved bindings/designator are immutable")
 
 
 def _stable_snapshot(snapshot: dict) -> dict:
@@ -101,6 +325,127 @@ def _expected_snapshot(snapshot: dict, operation: dict) -> dict:
     return value
 
 
+def _verify_snapshot(before_raw: dict, after_raw: dict, plan: Plan) -> dict:
+    op = plan.operation
+    action = op["action"]
+    target = plan.preview.target
+    if action in {"set_component_properties", "move_component"}:
+        if _stable_snapshot(after_raw) != _expected_snapshot(before_raw, op):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh target/other-object readback does not match expected state")
+        return {}
+
+    before = _stable_snapshot(before_raw)
+    after = _stable_snapshot(after_raw)
+
+    if action == "place_component":
+        applied = plan.applied_result or {}
+        new_id = applied.get("primitiveId")
+        new_des = applied.get("designator")
+        if not new_id or not new_des:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Missing applied placement identity")
+        before_by_id = {c["primitiveId"]: c for c in before["components"]}
+        after_by_id = {c["primitiveId"]: c for c in after["components"]}
+        if set(after_by_id) != set(before_by_id) | {new_id}:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh component inventory does not match single planned placement")
+        for cid, comp in before_by_id.items():
+            if after_by_id[cid] != comp:
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Existing schematic component changed during placement")
+        placed = after_by_id[new_id]
+        if (placed.get("designator") != new_des
+                or not _close(placed["x"], op["x"]) or not _close(placed["y"], op["y"])
+                or placed.get("rotation") != op.get("rotation", 0)
+                or placed.get("mirror") is not op.get("mirror", False)):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh placed component pose/designator does not match plan")
+        expected_sub = plan.meta.get("sub_part_name")
+        if expected_sub and placed.get("subPartName") != expected_sub:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh placed component subPartName does not match verified library device")
+        props = placed.get("properties") or {}
+        unique_id = props.get("Unique ID")
+        if (not isinstance(unique_id, str) or not unique_id or unique_id in before["netlist"]["components"]
+                or props.get("Designator") != new_des
+                or not props.get("Symbol") or not props.get("Device")):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh placed component identity/library bindings are invalid")
+        if plan.meta.get("footprint_source") and not props.get("Footprint"):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh placed component is missing verified footprint association")
+        for k, v in (op.get("properties") or {}).items():
+            if props.get(k) != v:
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh placed component properties do not match plan")
+        expected_pins = sorted(plan.meta["expected_pins"], key=lambda p: p["pinNumber"])
+        actual_pins = sorted(placed.get("pins") or [], key=lambda p: p["pinNumber"])
+        if len(actual_pins) != len(expected_pins):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh placed component pin count does not match library symbol geometry")
+        for exp, act in zip(expected_pins, actual_pins):
+            if (act.get("pinNumber") != exp["pinNumber"] or act.get("pinName") != exp["pinName"]
+                    or not _close(act["x"], exp["x"]) or not _close(act["y"], exp["y"])):
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh placed component pins do not match planned geometry")
+        # Verify authoritative SCH_Netlist: existing components/nets unchanged; new component present & unconnected.
+        normalize_netlist(after_raw["netlist"], target, after_raw["components"])
+        before_nl = before["netlist"]["components"]
+        after_nl = after["netlist"]["components"]
+        if set(after_nl) != set(before_nl) | {unique_id}:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Authoritative netlist component set does not match planned placement")
+        for uid, entry in before_nl.items():
+            if after_nl[uid] != entry:
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Existing netlist component/connectivity changed during placement")
+        new_nl = after_nl[unique_id]
+        if new_nl.get("props", {}).get("Designator") != new_des:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Authoritative netlist designator mismatch for placed component")
+        for k, v in (op.get("properties") or {}).items():
+            if new_nl.get("props", {}).get(k) != v:
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Authoritative netlist properties mismatch for placed component")
+        pin_map = new_nl.get("pinInfoMap") or {}
+        if set(pin_map) != {p["pinNumber"] for p in expected_pins}:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Authoritative netlist pin set mismatch for placed component")
+        if any(info.get("net") != "" for info in pin_map.values()):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Newly placed component unexpectedly shorted to an existing net")
+        return {"placed_component": {"primitive_id": new_id, "designator": new_des, "unique_id": unique_id,
+                                     "x": placed["x"], "y": placed["y"], "rotation": placed["rotation"],
+                                     "mirror": placed["mirror"], "pins": placed["pins"]}}
+
+    if action == "connect_pins":
+        if after["components"] != before["components"]:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Existing schematic components changed during connect_pins")
+        before_endpoints = normalize_netlist(before_raw["netlist"], target, before_raw["components"])
+        after_endpoints = normalize_netlist(after_raw["netlist"], target, after_raw["components"])
+        before_map = {(e["page"], e["component"], e["pin"], e["unit"]): e["net"] for e in before_endpoints}
+        after_map = {(e["page"], e["component"], e["pin"], e["unit"]): e["net"] for e in after_endpoints}
+        if set(before_map) != set(after_map):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Authoritative netlist pin universe changed unexpectedly")
+        from_key = tuple(plan.meta["from_key"])
+        to_key = tuple(plan.meta["to_key"])
+        net_a = after_map.get(from_key, "")
+        net_b = after_map.get(to_key, "")
+        if not net_a or net_a != net_b:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Authoritative SCH_Netlist did not verify electrical connectivity between target pins")
+        applied_wires = (plan.applied_result or {}).get("wires") or []
+        written_nets = [w.get("net", "") for w in applied_wires if w.get("net")]
+        expected_net = written_nets[0] if written_nets else plan.meta.get("expected_net")
+        if expected_net and net_a != expected_net:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Authoritative netlist net name does not match the planned net")
+        for key, old_net in before_map.items():
+            if key in {from_key, to_key}:
+                continue
+            if after_map[key] != old_net:
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned electrical net change on non-target pin detected")
+        # Also verify component props in netlist did not change.
+        if set(before["netlist"]["components"]) != set(after["netlist"]["components"]):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Authoritative netlist component set changed during connect_pins")
+        for uid, comp in before["netlist"]["components"].items():
+            if after["netlist"]["components"][uid].get("props") != comp.get("props"):
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Authoritative netlist component properties changed during connect_pins")
+        return {"connectivity_verified": {
+            "authoritative": True,
+            "api": "eda.sch_Netlist",
+            "net": net_a,
+            "endpoints": [
+                {"page": from_key[0], "component": from_key[1], "pin": from_key[2], "unit": from_key[3], "net": net_a},
+                {"page": to_key[0], "component": to_key[1], "pin": to_key[2], "unit": to_key[3], "net": net_b},
+            ],
+        }}
+
+    raise EdaError("UNSUPPORTED_CAPABILITY", "Unrecognized action during snapshot verification")
+
+
 def _disk_records(root, settings, target: Target | None = None) -> dict:
     """Compare every saved atom, including opaque content, not just components."""
     result = {}
@@ -112,8 +457,8 @@ def _disk_records(root, settings, target: Target | None = None) -> dict:
             for r in read_records(path, root, settings):
                 if target and r.scope == target.document_id:
                     if ((r.kind == "DOCHEAD" and (r.dialect != "vendor" or r.opaque or r.document_kind != "SCH_PAGE"))
-                            or (r.kind in {"COMPONENT", "ATTR"} and r.opaque)):
-                        raise EdaError("UNSUPPORTED_CAPABILITY", "Target component/attribute storage profile is not certified")
+                            or (r.kind in {"COMPONENT", "ATTR", "WIRE", "LINE"} and r.opaque)):
+                        raise EdaError("UNSUPPORTED_CAPABILITY", "Target component/attribute/wire storage profile is not certified")
                 key = (r.file, r.scope, r.kind, r.entity_id)
                 if key in seen:
                     raise EdaError("UNSUPPORTED_CAPABILITY", "Repeated atom history needs a certified consistency resolver")
@@ -159,8 +504,203 @@ def _direct_component(atoms: dict, target: Target, component_id: str):
     return matches[0][0], matches[0][1], attributes
 
 
-def _verify_disk(before: dict, after: dict, plan: Plan) -> None:
+def _target_file(atoms: dict, target: Target) -> str:
+    files = {k[0] for k in atoms if k[1] == target.document_id and k[2] == "DOCHEAD"}
+    if not files:
+        files = {k[0] for k in atoms if k[1] == target.document_id}
+    if len(files) != 1:
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Target schematic page file identity is ambiguous")
+    return next(iter(files))
+
+
+def _is_timestamp_update(key: tuple, old, new, target: Target) -> bool:
+    _, scope, kind, _ = key
+    return (scope == target.document_id and kind == "ATTR" and isinstance(old, dict) and isinstance(new, dict)
+            and old.get("key") in {"@Update Time", "@Update Date"} and new == {**old, "value": new.get("value")})
+
+
+def _verify_disk_place(before: dict, after: dict, plan: Plan) -> list[str]:
     op, target = plan.operation, plan.preview.target
+    applied = plan.applied_result or {}
+    new_id = applied.get("primitiveId")
+    new_des = applied.get("designator")
+    if not new_id or not new_des:
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Missing applied placement identity")
+    tfile = _target_file(before, target)
+    try:
+        comp_key, disk_comp, attributes = _direct_component(after, target, new_id)
+    except EdaError as exc:
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk does not contain the newly placed component atom") from exc
+    if comp_key[0] != tfile or comp_key in before:
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Newly placed component atom file/identity is invalid")
+    if (not _close(disk_comp.get("x", math.nan), op["x"]) or not _close(disk_comp.get("y", math.nan), op["y"])
+            or disk_comp.get("rotation") != op.get("rotation", 0)
+            or disk_comp.get("isMirror") is not op.get("mirror", False)
+            or disk_comp.get("yAxisDirection") != "up"):
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk placed component geometry does not match plan")
+    expected_sub = plan.meta.get("sub_part_name")
+    if expected_sub and disk_comp.get("partId") != expected_sub:
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk placed component partId does not match plan")
+
+    by_attr_key: dict[str, list[dict]] = {}
+    for attr in attributes.values():
+        k = attr.get("key")
+        if isinstance(k, str):
+            by_attr_key.setdefault(k, []).append(attr)
+
+    def single_attr(name: str) -> str:
+        items = by_attr_key.get(name) or []
+        if len(items) != 1 or not isinstance(items[0].get("value"), str) or not items[0]["value"]:
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Fresh disk placed component missing unique {name} attribute")
+        return items[0]["value"]
+
+    if single_attr("Designator") != new_des:
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk placed component designator mismatch")
+    single_attr("Unique ID")
+    local_symbol = single_attr("Symbol")
+    local_device = single_attr("Device")
+    for k, v in (op.get("properties") or {}).items():
+        items = by_attr_key.get(k) or []
+        if len(items) != 1 or items[0].get("value") != v:
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Fresh disk placed property {k} does not match plan")
+
+    # Verify imported library dependency scopes (if newly added) strictly by source provenance.
+    before_scopes = {k[1] for k in before if k[0] == tfile}
+    allowed_lib_scopes: dict[str, str] = {}
+    device_meta = after.get((tfile, local_device, "META", "META"))
+    device_head = after.get((tfile, local_device, "DOCHEAD", local_device))
+    if local_device not in before_scopes:
+        if (not isinstance(device_head, dict) or device_head.get("docType") != "DEVICE"
+                or not isinstance(device_meta, dict)
+                or device_meta.get("title") != plan.meta["device_name"]
+                or device_meta.get("source") != plan.meta["device_source"]):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Imported DEVICE library copy does not match verified library provenance")
+        dev_attrs = device_meta.get("attributes") or {}
+        if dev_attrs.get("Symbol") != local_symbol:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Imported DEVICE does not reference the placed component symbol copy")
+        allowed_lib_scopes[local_device] = "DEVICE"
+
+    if local_symbol not in before_scopes:
+        sym_head = after.get((tfile, local_symbol, "DOCHEAD", local_symbol))
+        sym_meta = after.get((tfile, local_symbol, "META", "META"))
+        sym_pins = [k for k in after if k[0] == tfile and k[1] == local_symbol and k[2] == "PIN"]
+        if (not isinstance(sym_head, dict) or sym_head.get("docType") != "SYMBOL"
+                or not isinstance(sym_meta, dict)
+                or sym_meta.get("source") != plan.meta["symbol_source"]
+                or len(sym_pins) != len(plan.meta["expected_pins"])):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Imported SYMBOL library copy does not match verified symbol provenance/pins")
+        allowed_lib_scopes[local_symbol] = "SYMBOL"
+
+    local_footprint = None
+    if isinstance(device_meta, dict) and isinstance(device_meta.get("attributes"), dict):
+        fp_val = device_meta["attributes"].get("Footprint")
+        if isinstance(fp_val, str) and fp_val:
+            local_footprint = fp_val
+    if local_footprint and local_footprint not in before_scopes:
+        expected_fp_source = plan.meta.get("footprint_source")
+        fp_head = after.get((tfile, local_footprint, "DOCHEAD", local_footprint))
+        fp_meta = after.get((tfile, local_footprint, "META", "META"))
+        if (not expected_fp_source or not isinstance(fp_head, dict) or fp_head.get("docType") != "FOOTPRINT"
+                or not isinstance(fp_meta, dict) or fp_meta.get("source") != expected_fp_source):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Imported FOOTPRINT library copy does not match verified library provenance")
+        allowed_lib_scopes[local_footprint] = "FOOTPRINT"
+
+    for key in before.keys() | after.keys():
+        old, new = before.get(key), after.get(key)
+        if old == new:
+            continue
+        file_name, scope, kind, entity_id = key
+        if _is_timestamp_update(key, old, new, target):
+            continue
+        if file_name != tfile or old is not None:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned file or existing atom modification detected during placement")
+        if scope == target.document_id:
+            if kind == "COMPONENT" and entity_id == new_id:
+                continue
+            if kind == "ATTR" and isinstance(new, dict) and new.get("parentId") == new_id:
+                continue
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned schematic page atom created during placement")
+        lib_doc_type = allowed_lib_scopes.get(scope)
+        if lib_doc_type == "DEVICE" and kind in {"DOCHEAD", "META"}:
+            continue
+        if lib_doc_type in {"SYMBOL", "FOOTPRINT"} and kind not in {"COMPONENT", "WIRE"}:
+            continue
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned library or unrelated atom created during placement")
+    return sorted(allowed_lib_scopes)
+
+
+def _segment_match(seg_a: tuple[tuple[float, float], tuple[float, float]],
+                   seg_b: tuple[tuple[float, float], tuple[float, float]]) -> bool:
+    return ((_pt_close(seg_a[0], seg_b[0]) and _pt_close(seg_a[1], seg_b[1]))
+            or (_pt_close(seg_a[0], seg_b[1]) and _pt_close(seg_a[1], seg_b[0])))
+
+
+def _verify_disk_connect(before: dict, after: dict, plan: Plan) -> None:
+    target = plan.preview.target
+    tfile = _target_file(before, target)
+    planned_wires = plan.meta["wires"]
+    created_wires = (plan.applied_result or {}).get("wires") or []
+    if len(created_wires) != len(planned_wires):
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Created wire count does not match plan")
+
+    allowed_new_keys: set[tuple] = set()
+    for spec, created in zip(planned_wires, created_wires):
+        wire_id = created["primitiveId"]
+        written_net = created.get("net") or ""
+        wire_key = (tfile, target.document_id, "WIRE", wire_id)
+        if wire_key in before or wire_key not in after or not isinstance(after[wire_key], dict):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk does not contain the planned WIRE atom")
+        allowed_new_keys.add(wire_key)
+
+        expected_pts = [(float(p[0]), float(p[1])) for p in spec["line"]]
+        expected_segs = list(zip(expected_pts, expected_pts[1:]))
+        line_entries = [(k, v) for k, v in after.items()
+                        if k[0] == tfile and k[1] == target.document_id and k[2] == "LINE"
+                        and k not in before and isinstance(v, dict) and v.get("lineGroup") == wire_id]
+        if len(line_entries) != len(expected_segs):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk LINE segment count does not match planned wire")
+        unmatched = list(expected_segs)
+        for line_key, line_val in line_entries:
+            if line_val.get("yAxisDirection") != "up":
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk LINE atom yAxisDirection is not certified")
+            actual_seg = ((float(line_val["startX"]), float(line_val["startY"])),
+                          (float(line_val["endX"]), float(line_val["endY"])))
+            match_idx = next((idx for idx, exp in enumerate(unmatched) if _segment_match(actual_seg, exp)), None)
+            if match_idx is None:
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk LINE segment geometry does not match planned wire")
+            unmatched.pop(match_idx)
+            allowed_new_keys.add(line_key)
+
+        attr_entries = [(k, v) for k, v in after.items()
+                        if k[0] == tfile and k[1] == target.document_id and k[2] == "ATTR"
+                        and k not in before and isinstance(v, dict) and v.get("parentId") == wire_id]
+        if written_net:
+            if (len(attr_entries) != 1 or attr_entries[0][1].get("key") != "NET"
+                    or attr_entries[0][1].get("value") != written_net
+                    or attr_entries[0][1].get("yAxisDirection") != "up"):
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk NET attribute does not match planned wire net")
+            allowed_new_keys.add(attr_entries[0][0])
+        elif attr_entries:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned attribute created on unnamed wire")
+
+    for key in before.keys() | after.keys():
+        old, new = before.get(key), after.get(key)
+        if old == new:
+            continue
+        if _is_timestamp_update(key, old, new, target):
+            continue
+        if old is None and key in allowed_new_keys:
+            continue
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned file or saved atom change detected during connect_pins")
+
+
+def _verify_disk(before: dict, after: dict, plan: Plan) -> list[str]:
+    op, target = plan.operation, plan.preview.target
+    if op["action"] == "place_component":
+        return _verify_disk_place(before, after, plan)
+    if op["action"] == "connect_pins":
+        _verify_disk_connect(before, after, plan)
+        return []
     baseline_component = next(c for c in plan.baseline["snapshot"]["components"] if c["primitiveId"] == op["component_id"])
     requested = op.get("properties") or {}
     inherited = baseline_component.get("properties", {})
@@ -207,9 +747,10 @@ def _verify_disk(before: dict, after: dict, plan: Plan) -> None:
                      and new == {**old, "value": new["value"]}))):
                 continue
         # Save may update only these documented drawing timestamp values.
-        if kind == "ATTR" and isinstance(old, dict) and old.get("key") in {"@Update Time", "@Update Date"} and new == {**old, "value": new.get("value")}:
+        if _is_timestamp_update(key, old, new, target):
             continue
         raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned saved object change detected")
+    return []
 
 
 class ChangeManager:
@@ -253,7 +794,286 @@ class ChangeManager:
         if files != after or revision != end:
             raise EdaError("SOURCE_CHANGED", "Project files changed during preview/preflight readback")
         return {"snapshot": read["snapshot"], "atoms": atoms, "files": files,
+                "live_revision": read["revision"],
                 "revision": digest({"live": read["revision"], "disk": revision})}
+
+    def _existing_wire_segments(self, atoms: dict, target: Target) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+        segments = []
+        for key, value in atoms.items():
+            if key[1] == target.document_id and key[2] == "LINE" and isinstance(value, dict):
+                sx, sy, ex, ey = value.get("startX"), value.get("startY"), value.get("endX"), value.get("endY")
+                if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (sx, sy, ex, ey)):
+                    segments.append(((float(sx), float(sy)), (float(ex), float(ey))))
+        return segments
+
+    async def _plan_place(self, binding_id: str, target: Target, op: dict, baseline: dict) -> tuple[dict, dict]:
+        if any(k not in op for k in ("library_uuid", "device_uuid", "x", "y")):
+            raise EdaError("INVALID_ARGUMENT", "place_component requires library_uuid, device_uuid, x, and y")
+        if any(not math.isfinite(op[k]) or abs(op[k]) > 1_000_000 for k in ("x", "y")):
+            raise EdaError("INVALID_ARGUMENT", "place_component requires finite x/y in native 0.01-inch units")
+        rotation = op.get("rotation", 0)
+        mirror = op.get("mirror", False)
+        designator = op.get("designator")
+        if designator is not None:
+            if not DESIGNATOR_RE.fullmatch(designator):
+                raise EdaError("INVALID_ARGUMENT", "Invalid schematic designator format")
+            existing_designators = {c.get("designator") for c in baseline["snapshot"]["components"]}
+            nl = json.loads(baseline["snapshot"]["netlist"])
+            existing_designators.update(c.get("props", {}).get("Designator") for c in (nl.get("components") or {}).values())
+            if designator in existing_designators:
+                raise EdaError("TARGET_MISMATCH", "Requested designator already exists in the schematic/netlist")
+        _validate_business_properties(op.get("properties"), required=False)
+
+        # Force real library readback bound to this session; reject guessed IDs.
+        lib_read = await self.sessions.read(binding_id, "inspect_library_device",
+                                            {"device_id": op["device_uuid"], "library_id": op["library_uuid"]})
+        if baseline.get("live_revision") and lib_read.get("revision") and lib_read["revision"] != baseline["live_revision"]:
+            raise EdaError("SOURCE_CHANGED", "Source revision changed during library readback")
+        device = lib_read.get("device")
+        geometry = lib_read.get("geometry")
+        if (not isinstance(device, dict) or device.get("uuid") != op["device_uuid"]
+                or device.get("libraryUuid") != op["library_uuid"] or not isinstance(device.get("name"), str)
+                or not device["name"]):
+            raise EdaError("TARGET_MISMATCH", "Real library readback did not match requested library_uuid/device_uuid")
+        eligibility = placement_eligibility(device, geometry)
+        if not eligibility["eligible"]:
+            raise EdaError("UNSUPPORTED_CAPABILITY", "; ".join(eligibility["reasons"]))
+
+        symbol = device["association"]["symbol"]
+        footprint = device["association"].get("footprint")
+        expected_pins = []
+        for pin in eligibility["pins"]:
+            px, py = transform_pin(pin["x"], pin["y"], op["x"], op["y"], rotation, mirror)
+            expected_pins.append({"pinNumber": pin["pinNumber"], "pinName": pin["pinName"],
+                                  "x": px, "y": py, "side": pin["side"]})
+
+        # Ensure baseline netlist is certifiable and placement does not collide with existing pins or wires.
+        normalize_netlist(baseline["snapshot"]["netlist"], target, baseline["snapshot"]["components"])
+        existing_pins = [(float(p["x"]), float(p["y"]))
+                         for c in baseline["snapshot"]["components"] for p in c.get("pins", [])]
+        existing_segments = self._existing_wire_segments(baseline["atoms"], target)
+        for pin in expected_pins:
+            pt = (float(pin["x"]), float(pin["y"]))
+            if any(_pt_close(pt, ep) for ep in existing_pins):
+                raise EdaError("UNSUPPORTED_CAPABILITY", "Placement pin collides with an existing schematic pin")
+            if any(_point_on_orth_segment(pt, a, b) for a, b in existing_segments):
+                raise EdaError("UNSUPPORTED_CAPABILITY", "Placement pin lands on an existing schematic wire")
+
+        footprint_source = (f"{footprint['uuid']}|{footprint['libraryUuid']}"
+                            if isinstance(footprint, dict) and footprint.get("uuid") and footprint.get("libraryUuid") else None)
+        meta = {
+            "device_name": device["name"],
+            "device_source": f"{device['uuid']}|{device['libraryUuid']}",
+            "symbol_source": f"{symbol['uuid']}|{symbol['libraryUuid']}",
+            "footprint_source": footprint_source,
+            "sub_part_name": eligibility["sub_part_name"],
+            "expected_pins": expected_pins,
+            "rotation": rotation,
+            "mirror": mirror,
+        }
+        expected_diff = {
+            "action": "place_component",
+            "page": target.document_id,
+            "device": {
+                "library_uuid": device["libraryUuid"],
+                "device_uuid": device["uuid"],
+                "name": device["name"],
+                "symbol_uuid": symbol["uuid"],
+                "symbol_library_uuid": symbol["libraryUuid"],
+                "footprint_uuid": footprint["uuid"] if footprint_source else None,
+                "footprint_library_uuid": footprint["libraryUuid"] if footprint_source else None,
+                "sub_part_name": eligibility["sub_part_name"],
+            },
+            "placement": {
+                "x": op["x"], "y": op["y"], "units": "0.01_inch", "y_axis_direction": "up",
+                "rotation": rotation, "mirror": mirror,
+                "designator": designator or "auto_assigned",
+                "properties": op.get("properties") or {},
+            },
+            "expected_pins": expected_pins,
+            "allowed_new_atom_categories": [
+                "COMPONENT (1 new atom in target SCH_PAGE)",
+                "ATTR (child attributes with parentId == new component primitiveId)",
+                "Optional project-library copies in target .esch2 matching exact source UUID|libraryUuid (DEVICE, SYMBOL, optional FOOTPRINT)",
+            ],
+            "existing_entities_modified": False,
+            "risks": [
+                "Non-project library devices import local SYMBOL/FOOTPRINT/DEVICE copies into the schematic file",
+                "Unique ID (gge<N>) and auto-assigned designator (when omitted) are allocated by JLCEDA Source",
+            ],
+            "metadata_policy": "Document writer clocks/client/user and drawing update timestamps may refresh; identity/type and unknown header extensions remain checked",
+        }
+        return meta, expected_diff
+
+    async def _plan_connect(self, binding_id: str, target: Target, op: dict, baseline: dict) -> tuple[dict, dict]:
+        from_ref = op.get("from_pin")
+        to_ref = op.get("to_pin")
+        if not isinstance(from_ref, dict) or not isinstance(to_ref, dict):
+            raise EdaError("INVALID_ARGUMENT", "connect_pins requires explicit from_pin and to_pin endpoint references")
+        if from_ref.get("page") and to_ref.get("page") and from_ref["page"] != to_ref["page"]:
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Cross-page connect_pins is not certified; both pins must belong to the bound page")
+        for ref in (from_ref, to_ref):
+            if ref.get("page") and ref["page"] != target.document_id:
+                raise EdaError("TARGET_MISMATCH", "Pin page does not match the bound schematic document")
+
+        requested_net = op.get("net")
+        if requested_net is not None:
+            if not NET_NAME_RE.fullmatch(requested_net):
+                raise EdaError("INVALID_ARGUMENT", "Net name must be 1-128 valid non-auto characters (cannot start with $)")
+        strategy = op.get("strategy") or "auto"
+        waypoints = op.get("waypoints")
+        if waypoints is not None and strategy == "net_label":
+            raise EdaError("INVALID_ARGUMENT", "waypoints cannot be combined with strategy=net_label")
+
+        components = baseline["snapshot"]["components"]
+        endpoints = normalize_netlist(baseline["snapshot"]["netlist"], target, components)
+        net_by_key = {(e["page"], e["component"], e["pin"], e["unit"]): e["net"] for e in endpoints}
+
+        pin_geom_cache: dict[str, list[dict]] = {}
+        for cid in dict.fromkeys((from_ref["component_id"], to_ref["component_id"])):
+            matches = [c for c in components if c["primitiveId"] == cid]
+            if len(matches) != 1 or not matches[0].get("properties", {}).get("Unique ID"):
+                raise EdaError("TARGET_MISMATCH", f"Referenced electrical component {cid} does not exist on the bound page")
+            comp = matches[0]
+            unique = comp["properties"]["Unique ID"]
+            if ("Multi-Part Group" in comp["properties"]
+                    or sum(c.get("properties", {}).get("Unique ID") == unique for c in components) != 1):
+                raise EdaError("UNSUPPORTED_CAPABILITY", "Multi-part/group component pin wiring is not certified")
+            pin_read = await self.sessions.read(binding_id, "inspect_pins", {"component_id": cid})
+            if baseline.get("live_revision") and pin_read.get("revision") and pin_read["revision"] != baseline["live_revision"]:
+                raise EdaError("SOURCE_CHANGED", "Source revision changed during real pin geometry readback")
+            pins = pin_read.get("pins")
+            if not isinstance(pins, list) or not pins:
+                raise EdaError("UNSUPPORTED_CAPABILITY", "Real pin geometry readback is unavailable for target component")
+            pin_geom_cache[cid] = pins
+
+        def resolve(ref: dict) -> tuple[dict, dict, tuple[str, str, str, str], str]:
+            comp = next(c for c in components if c["primitiveId"] == ref["component_id"])
+            unit = comp.get("subPartName") or "1"
+            if ref.get("unit") and ref["unit"] != unit:
+                raise EdaError("TARGET_MISMATCH", "Specified component unit/subPartName does not match bound component")
+            comp_pins = [p for p in comp.get("pins", []) if p.get("pinNumber") == ref["pin"]]
+            geom_pins = [p for p in pin_geom_cache[ref["component_id"]] if p.get("pinNumber") == ref["pin"]]
+            if not comp_pins or not geom_pins:
+                raise EdaError("TARGET_MISMATCH", f"Pin {ref['pin']} does not exist on component {ref['component_id']}")
+            if len(comp_pins) > 1 or len(geom_pins) > 1:
+                raise EdaError("UNSUPPORTED_CAPABILITY", f"Ambiguous pin {ref['pin']} on component {ref['component_id']}")
+            cp, gp = comp_pins[0], geom_pins[0]
+            if not _pt_close((cp["x"], cp["y"]), (gp["x"], gp["y"])):
+                raise EdaError("UNSUPPORTED_CAPABILITY", "Component Source pin coordinate disagrees with pin geometry readback")
+            key = (target.document_id, comp["primitiveId"], ref["pin"], unit)
+            if key not in net_by_key:
+                raise EdaError("UNSUPPORTED_CAPABILITY", "Target pin is missing from authoritative SCH_Netlist")
+            return comp, gp, key, net_by_key[key]
+
+        comp_a, gp_a, key_a, net_a = resolve(from_ref)
+        comp_b, gp_b, key_b, net_b = resolve(to_ref)
+        if key_a == key_b:
+            raise EdaError("INVALID_ARGUMENT", "Cannot connect a pin to itself")
+        if _pt_close((gp_a["x"], gp_a["y"]), (gp_b["x"], gp_b["y"])):
+            raise EdaError("INVALID_ARGUMENT", "Target pins share identical coordinates")
+
+        # Net conflict and unnamed-net safety rules.
+        if net_a and net_b:
+            if net_a == net_b:
+                raise EdaError("INVALID_ARGUMENT", f"Endpoints are already connected on authoritative net {net_a}")
+            raise EdaError("UNSUPPORTED_CAPABILITY", f"Endpoints belong to conflicting existing nets ({net_a} vs {net_b})")
+        existing_net = net_a or net_b
+        if existing_net.startswith("$"):
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Connecting to an unnamed auto-generated net ($...) is not certified")
+        if existing_net and requested_net and requested_net.upper() != existing_net.upper():
+            raise EdaError("UNSUPPORTED_CAPABILITY", f"Requested net {requested_net} conflicts with existing authoritative net {existing_net}")
+        effective_net = existing_net or requested_net
+
+        # Collect collision obstacles across the page.
+        target_coords = [(float(gp_a["x"]), float(gp_a["y"])), (float(gp_b["x"]), float(gp_b["y"]))]
+        other_pins = []
+        for comp in components:
+            for pin in comp.get("pins", []):
+                pt = (float(pin["x"]), float(pin["y"]))
+                if any(_pt_close(pt, tc) for tc in target_coords):
+                    continue
+                other_pins.append(pt)
+        existing_segments = self._existing_wire_segments(baseline["atoms"], target)
+
+        chosen_strategy = strategy
+        planned_wires: list[dict] = []
+        if strategy == "net_label" or (strategy == "auto" and existing_net and waypoints is None):
+            if not effective_net:
+                raise EdaError("INVALID_ARGUMENT", "net_label strategy requires an explicit net name when both pins are unconnected")
+            chosen_strategy = "net_label"
+            targets_needing_stub = []
+            if not net_a:
+                targets_needing_stub.append(gp_a)
+            if not net_b:
+                targets_needing_stub.append(gp_b)
+            added_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+            for gp in targets_needing_stub:
+                stub = _plan_stub_wire(gp, other_pins, existing_segments + added_segs)
+                if stub is None:
+                    raise EdaError("UNSUPPORTED_CAPABILITY", "No collision-free net-label stub placement available at target pin")
+                added_segs.append(((stub[0][0], stub[0][1]), (stub[1][0], stub[1][1])))
+                planned_wires.append({"line": stub, "net": effective_net})
+        else:
+            chosen_strategy = "wire"
+            route = _plan_orthogonal_wire(gp_a, gp_b, other_pins, existing_segments, waypoints=waypoints)
+            if route is not None:
+                spec = {"line": route}
+                if effective_net:
+                    spec["net"] = effective_net
+                planned_wires.append(spec)
+            elif strategy == "auto" and effective_net:
+                chosen_strategy = "net_label"
+                added_segs = []
+                for gp, existing in ((gp_a, net_a), (gp_b, net_b)):
+                    if existing:
+                        continue
+                    stub = _plan_stub_wire(gp, other_pins, existing_segments + added_segs)
+                    if stub is None:
+                        raise EdaError("UNSUPPORTED_CAPABILITY", "No collision-free wire route or net-label stub found between endpoints")
+                    added_segs.append(((stub[0][0], stub[0][1]), (stub[1][0], stub[1][1])))
+                    planned_wires.append({"line": stub, "net": effective_net})
+            else:
+                raise EdaError("UNSUPPORTED_CAPABILITY", "No collision-free orthogonal wire route found; supply explicit waypoints or net_label strategy with a net name")
+
+        existing_members = ([e for e in endpoints if effective_net and e["net"].upper() == effective_net.upper()]
+                            if effective_net else [])
+        meta = {
+            "strategy": chosen_strategy,
+            "wires": planned_wires,
+            "from_key": list(key_a),
+            "to_key": list(key_b),
+            "expected_net": effective_net.upper() if effective_net else None,
+        }
+        expected_diff = {
+            "action": "connect_pins",
+            "page": target.document_id,
+            "strategy": chosen_strategy,
+            "from_endpoint": {"component_id": comp_a["primitiveId"], "designator": comp_a["designator"],
+                              "pin": from_ref["pin"], "unit": key_a[3], "x": gp_a["x"], "y": gp_a["y"],
+                              "side": gp_a.get("side"), "current_net": net_a},
+            "to_endpoint": {"component_id": comp_b["primitiveId"], "designator": comp_b["designator"],
+                            "pin": to_ref["pin"], "unit": key_b[3], "x": gp_b["x"], "y": gp_b["y"],
+                            "side": gp_b.get("side"), "current_net": net_b},
+            "planned_net": effective_net or "auto_assigned_by_netlist",
+            "existing_net_members": existing_members,
+            "planned_wires": planned_wires,
+            "units": "0.01_inch",
+            "y_axis_direction": "up",
+            "allowed_new_atom_categories": [
+                f"WIRE ({len(planned_wires)} new wire group(s) in target SCH_PAGE)",
+                "LINE (exact planned orthogonal segments bound to new WIRE group(s))",
+                "ATTR (key=NET bound to new WIRE group when net is named)",
+            ],
+            "existing_entities_modified": False,
+            "post_save_authority": "Official eda.sch_Netlist.getNetlist('JLCEDA') pinInfoMap connectivity verification",
+            "risks": [
+                "Net names may be normalized to uppercase by JLCEDA canvas settings",
+                "Run easyeda_check_design / easyeda_review_design separately for post-edit DRC delta",
+            ],
+            "metadata_policy": "Document writer clocks/client/user and drawing update timestamps may refresh; identity/type and unknown header extensions remain checked",
+        }
+        return meta, expected_diff
 
     async def preview(self, binding_id: str, operation: ChangeOperation) -> dict:
         target = self.sessions.target(binding_id)
@@ -264,62 +1084,91 @@ class ChangeManager:
         if len(self.plans) >= 16:
             raise EdaError("RESULT_TOO_LARGE", "Active preview limit reached; settle or expire existing changes")
         op = operation.model_dump(exclude_none=True)
-        if op["action"] in {"place_component", "connect_pins"}:
-            raise EdaError("UNSUPPORTED_CAPABILITY", "Placement pin-to-pad mapping and full wiring persistence are not yet live-certified")
+        action = op["action"]
         caps = await self.sessions.native.write_capabilities(target)
-        if caps.get(op["action"]) is not True:
+        if caps.get(action) is not True:
             raise EdaError("UNSUPPORTED_CAPABILITY", "Requested action was not capability-probed")
+        if set(op) - ALLOWED_ACTION_FIELDS[action]:
+            raise EdaError("INVALID_ARGUMENT", f"Unsupported operation fields for {action}")
         baseline = await self._capture(binding_id)
-        component = [c for c in baseline["snapshot"]["components"] if c["primitiveId"] == op["component_id"]]
-        if len(component) != 1 or not component[0].get("properties", {}).get("Unique ID"):
-            raise EdaError("TARGET_MISMATCH", "Exactly one real electrical component must be selected")
-        unique = component[0]["properties"]["Unique ID"]
-        if ("Multi-Part Group" in component[0]["properties"] or
-                sum(c.get("properties", {}).get("Unique ID") == unique for c in baseline["snapshot"]["components"]) != 1):
-            raise EdaError("UNSUPPORTED_CAPABILITY", "V1 multipart/group propagation is not certified")
-        _, raw_component, raw_attributes = _direct_component(baseline["atoms"], target, op["component_id"])
-        c = component[0]
-        if (raw_component.get("yAxisDirection") != "up" or raw_component.get("partId") != c["subPartName"]
-                or raw_component.get("x") != c["x"] or raw_component.get("y") != c["y"]
-                or raw_component.get("rotation") != c["rotation"] or raw_component.get("isMirror") != c["mirror"]):
-            raise EdaError("UNSUPPORTED_CAPABILITY", "Target Source/disk identity or coordinate convention is not certified")
-        if any((a.get("x") is not None or a.get("y") is not None) and a.get("yAxisDirection") != "up" for a in raw_attributes.values()):
-            raise EdaError("UNSUPPORTED_CAPABILITY", "Target attribute coordinate convention is not certified")
-        endpoints = normalize_netlist(baseline["snapshot"]["netlist"], target, component)
-        if op["action"] == "set_component_properties":
-            props = op.get("properties")
-            if (not props or len(props) > 50 or "x" in op or "y" in op
-                    or any(not k or len(k) > 100 or len(v) > 4000 or k.startswith("@") or k in RESERVED or k in {"__proto__", "constructor", "prototype"} for k, v in props.items())):
-                raise EdaError("INVALID_ARGUMENT", "Provide 1-50 bounded business properties; reserved bindings/designator are immutable")
-            if any(sum(a.get("key") == key for a in raw_attributes.values()) > 1 for key in props):
-                raise EdaError("UNSUPPORTED_CAPABILITY", "Duplicate target attribute keys need a certified resolver")
+        meta: dict = {}
+        if action in {"set_component_properties", "move_component"}:
+            if not op.get("component_id"):
+                raise EdaError("INVALID_ARGUMENT", f"{action} requires component_id")
+            component = [c for c in baseline["snapshot"]["components"] if c["primitiveId"] == op["component_id"]]
+            if len(component) != 1 or not component[0].get("properties", {}).get("Unique ID"):
+                raise EdaError("TARGET_MISMATCH", "Exactly one real electrical component must be selected")
+            unique = component[0]["properties"]["Unique ID"]
+            if ("Multi-Part Group" in component[0]["properties"] or
+                    sum(c.get("properties", {}).get("Unique ID") == unique for c in baseline["snapshot"]["components"]) != 1):
+                raise EdaError("UNSUPPORTED_CAPABILITY", "V1 multipart/group propagation is not certified")
+            _, raw_component, raw_attributes = _direct_component(baseline["atoms"], target, op["component_id"])
+            c = component[0]
+            if (raw_component.get("yAxisDirection") != "up" or raw_component.get("partId") != c["subPartName"]
+                    or raw_component.get("x") != c["x"] or raw_component.get("y") != c["y"]
+                    or raw_component.get("rotation") != c["rotation"] or raw_component.get("isMirror") != c["mirror"]):
+                raise EdaError("UNSUPPORTED_CAPABILITY", "Target Source/disk identity or coordinate convention is not certified")
+            if any((a.get("x") is not None or a.get("y") is not None) and a.get("yAxisDirection") != "up" for a in raw_attributes.values()):
+                raise EdaError("UNSUPPORTED_CAPABILITY", "Target attribute coordinate convention is not certified")
+            endpoints = normalize_netlist(baseline["snapshot"]["netlist"], target, component)
+            if action == "set_component_properties":
+                _validate_business_properties(op.get("properties"), required=True)
+                props = op["properties"]
+                if any(sum(a.get("key") == key for a in raw_attributes.values()) > 1 for key in props):
+                    raise EdaError("UNSUPPORTED_CAPABILITY", "Duplicate target attribute keys need a certified resolver")
+            else:
+                if any(k not in op or not math.isfinite(op[k]) or abs(op[k]) > 1_000_000 for k in ("x", "y")):
+                    raise EdaError("INVALID_ARGUMENT", "Move requires finite x/y in native 0.01-inch units")
+                if not component[0].get("pins"):
+                    raise EdaError("UNSUPPORTED_CAPABILITY", "Move requires certified nonempty real pin membership")
+                if any(e["net"] for e in endpoints):
+                    raise EdaError("UNSUPPORTED_CAPABILITY", "V1 move is certified only for disconnected components; no implicit wire rerouting")
+            expected_diff = {
+                "component_id": op["component_id"], "action": action,
+                "fields": op.get("properties") or {"x": op.get("x"), "y": op.get("y")},
+                "materialized_effective_properties": component[0]["properties"] if action == "set_component_properties" else {},
+                "metadata_policy": "Document writer clocks/client/user and drawing update timestamps may refresh; identity/type and unknown header extensions remain checked",
+            }
+        elif action == "place_component":
+            meta, expected_diff = await self._plan_place(binding_id, target, op, baseline)
         else:
-            import math
-            if ("properties" in op or any(k not in op or not math.isfinite(op[k]) or abs(op[k]) > 1_000_000 for k in ("x", "y"))):
-                raise EdaError("INVALID_ARGUMENT", "Move requires finite x/y in native 0.01-inch units")
-            if not component[0].get("pins"):
-                raise EdaError("UNSUPPORTED_CAPABILITY", "Move requires certified nonempty real pin membership")
-            if any(e["net"] for e in endpoints):
-                raise EdaError("UNSUPPORTED_CAPABILITY", "V1 move is certified only for disconnected components; no implicit wire rerouting")
+            meta, expected_diff = await self._plan_connect(binding_id, target, op, baseline)
+
         self._fence(target)  # a different invocation may have become uncertain during preview reads
         preview = ChangePreview(preview_id=str(uuid.uuid4()), target=target, target_digest=digest(target.model_dump()),
             base_revision=baseline["revision"], operations_hash=digest(op),
             expires_at=datetime.fromtimestamp(time.time() + self.ttl, timezone.utc).isoformat())
-        self.plans[preview.preview_id] = Plan(preview, op, baseline, self.clock() + self.ttl)
-        return {**preview.model_dump(), "operation": op, "expected_difference": {"component_id": op["component_id"], "action": op["action"],
-                "fields": op.get("properties") or {"x": op.get("x"), "y": op.get("y")},
-                "materialized_effective_properties": component[0]["properties"] if op["action"] == "set_component_properties" else {},
-                "metadata_policy": "Document writer clocks/client/user and drawing update timestamps may refresh; identity/type and unknown header extensions remain checked"},
-
+        self.plans[preview.preview_id] = Plan(preview, op, baseline, self.clock() + self.ttl,
+                                              meta=meta, meta_hash=digest(meta))
+        return {**preview.model_dump(), "operation": op, "expected_difference": expected_diff,
                 "source_modified": False, "confirmation_required": True}
 
     def _plan(self, target, request: ApplyRequest) -> Plan:
         plan = self.plans.get(request.preview_id)
         if not plan or plan.preview.target != target or plan.preview.target_digest != request.target_digest or plan.preview.base_revision != request.base_revision:
             raise EdaError("TARGET_MISMATCH", "Preview target/revision/connection epoch does not match")
-        if digest(plan.operation) != plan.preview.operations_hash:
+        if digest(plan.operation) != plan.preview.operations_hash or (plan.meta_hash and digest(plan.meta) != plan.meta_hash):
             raise EdaError("TARGET_MISMATCH", "Stored operation hash no longer matches preview")
         return plan
+
+    def _mutate_payload(self, plan: Plan) -> dict:
+        action = plan.operation["action"]
+        if action in {"set_component_properties", "move_component"}:
+            return plan.operation
+        if action == "place_component":
+            return {
+                "action": "place_component",
+                "library_uuid": plan.operation["library_uuid"],
+                "device_uuid": plan.operation["device_uuid"],
+                "device_name": plan.meta["device_name"],
+                "x": plan.operation["x"],
+                "y": plan.operation["y"],
+                "rotation": plan.meta["rotation"],
+                "mirror": plan.meta["mirror"],
+                **({"designator": plan.operation["designator"]} if plan.operation.get("designator") else {}),
+                **({"properties": plan.operation["properties"]} if plan.operation.get("properties") else {}),
+            }
+        return {"action": "connect_pins", "wires": plan.meta["wires"]}
 
     async def apply(self, binding_id: str, request: ApplyRequest) -> dict:
         guard("apply_change", mode=self.settings.mode, confirm=request.confirm)
@@ -332,12 +1181,14 @@ class ChangeManager:
             current = await self._capture(binding_id)
             if current["revision"] != plan.preview.base_revision:
                 raise EdaError("SOURCE_CHANGED", "Source revision changed since preview; no write was sent")
-            await self.sessions.native.write_capabilities(target)
+            caps = await self.sessions.native.write_capabilities(target)
+            if caps.get(plan.operation["action"]) is not True:
+                raise EdaError("UNSUPPORTED_CAPABILITY", "Requested action capability is no longer available")
             if self.clock() >= plan.deadline or self.plans.get(request.preview_id) is not plan:
                 raise EdaError("STALE_PREVIEW", "Preview expired during preflight; no write was sent")
             plan.state = "applying"
             try:
-                result = await self.sessions.native.mutate(target, plan.operation, plan.baseline["snapshot"],
+                result = await self.sessions.native.mutate(target, self._mutate_payload(plan), plan.baseline["snapshot"],
                                                           expires_at=plan.preview.expires_at)
             except EdaError as exc:
                 if exc.code in {"TARGET_MISMATCH", "SOURCE_CHANGED", "STALE_PREVIEW"}:
@@ -353,6 +1204,7 @@ class ChangeManager:
                 self.fences[self.key(target)] = "OUTCOME_UNKNOWN"
                 raise EdaError("OUTCOME_UNKNOWN", "Write interrupted; never retry automatically") from exc
             plan.state = "applied"
+            plan.applied_result = result
             self.fences[self.key(target)] = "PERSISTENCE_UNVERIFIED"
             return {"ok": True, "preview_id": request.preview_id, "execution_status": "executed",
                     "persistence_status": "unverified", "verification_status": "pending", "result": result}
@@ -369,9 +1221,10 @@ class ChangeManager:
             try:
                 evidence = await self.sessions.native.persist(target)
                 after = await self._capture(binding_id)  # no transport/parser cache exists
-                if _stable_snapshot(after["snapshot"]) != _expected_snapshot(plan.baseline["snapshot"], plan.operation):
-                    raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh target/other-object readback does not match expected state")
-                _verify_disk(plan.baseline["atoms"], after["atoms"], plan)
+                details = _verify_snapshot(plan.baseline["snapshot"], after["snapshot"], plan)
+                imported_scopes = _verify_disk(plan.baseline["atoms"], after["atoms"], plan)
+                if "placed_component" in details:
+                    details["placed_component"]["imported_library_scopes"] = imported_scopes
             except BaseException as exc:
                 plan.state = "persistence_unverified"
                 self.fences[self.key(target)] = "PERSISTENCE_UNVERIFIED"
@@ -381,7 +1234,7 @@ class ChangeManager:
             self.fences.pop(self.key(target), None)
             return {"ok": True, "preview_id": request.preview_id, "execution_status": "executed", "verification_status": "verified",
                     "persistence_status": "verified", "engineering_check_status": "unavailable", "revision": after["revision"],
-                    "stages": PersistenceState().stages, "evidence": evidence,
+                    "stages": PersistenceState().stages, "evidence": evidence, **details,
                     "scope": "Current local folder project atoms and fresh schematic snapshot; not manufacturing sign-off"}
 
 

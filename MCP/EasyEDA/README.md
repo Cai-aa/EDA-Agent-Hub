@@ -20,14 +20,26 @@ automatic extension installation or client configuration changes.
   deletion atoms, keyed PAD_NET identities, schematic units and semantic diff.
   Historical fixture arrays remain supported; uncertified positional layouts and
   other vendor records remain **opaque**, not guessed. Coverage is incomplete.
-- **`set_component_properties`** and **`move_component` for disconnected single-part
-  schematic components with real pins**: preview → confirmed apply → save → disk/canvas barriers → protected
-  document reload → fresh target and whole-project atom verification. Both tested
-  again after full editor-session close/reopen on disposable projects.
-- Placement, `connect_pins`, connected-component movement, PCB writes, Gateway,
-  routing and manufacturing automation remain **UNSUPPORTED_CAPABILITY**. The
-  native placement/wire APIs exist; their full mapping/change-plan certification
-  is not complete in this adapter. See measured limitations, not blanket claims.
+- **Four live-certified schematic controlled-write actions** (all requiring
+  `EASYEDA_MCP_MODE=controlled_write`, read-only preview, strict boolean
+  `confirm=true`, and `save_and_verify` with disk/canvas barriers, protected
+  reload, uncached Source/netlist, and whole-project atom checks — plus full
+  editor-session close/reopen verification):
+  - `set_component_properties`: bounded business properties on single-part components.
+  - `move_component`: disconnected single-part schematic components with real pins.
+  - `place_component`: single-part electrical components backed by real in-session
+    library search/readback (`library_uuid` + `device_uuid`), symbol pin geometry
+    verification, collision checks, and provenance-bound verification of any newly
+    imported `DEVICE`/`SYMBOL`/`FOOTPRINT` library copies alongside the new
+    `COMPONENT` and child `ATTR` atoms.
+  - `connect_pins`: same-page real schematic pin endpoints resolved from
+    `SCH_SourcePin.getGeometry` (no coordinate guessing), supporting collision-free
+    orthogonal wires and net-label stubs, net-conflict/ambiguity rejection,
+    exact `WIRE`/`LINE`/`ATTR(NET)` atom verification, and authoritative
+    `eda.sch_Netlist.getNetlist('JLCEDA')` connectivity proof.
+- Connected-component movement, multi-part/cross-page wiring, multi-part placement,
+  PCB writes, Gateway, routing and manufacturing automation remain
+  **UNSUPPORTED_CAPABILITY**. See measured limitations, not blanket claims.
 
 Only official `eda.sch_Netlist` establishes actual pin connectivity. Offline
 labels/geometry are never proof of connectivity, NC, ERC/DRC or manufacturability.
@@ -85,9 +97,11 @@ these checks:
 
 1. `easyeda_preview_change(binding_id, operation)` returns `preview_id`,
    `target_digest`, `base_revision`, `operations_hash`, bound epoch and expiry.
-   Preview performs no source write. Example operation:
-   `{"action":"set_component_properties","component_id":"<real primitive ID>","properties":{"Value":"12k"}}`.
-   Move uses explicit `x/y` in native **0.01-inch** schematic units.
+   Preview performs no source write. Example operations:
+   - `{"action":"set_component_properties","component_id":"<real primitive ID>","properties":{"Value":"12k"}}`
+   - `{"action":"move_component","component_id":"<real disconnected ID>","x":310,"y":110}` (native **0.01-inch** units)
+   - `{"action":"place_component","library_uuid":"<searched lib>","device_uuid":"<searched dev>","x":440,"y":220,"rotation":90,"designator":"SW1","properties":{"Value":"LIVE_SW"}}`
+   - `{"action":"connect_pins","from_pin":{"component_id":"<c1>","pin":"2"},"to_pin":{"component_id":"<c2>","pin":"1"},"net":"NET_LINK","strategy":"auto"}`
 2. `easyeda_apply_change` requires the same binding, preview/digest/revision and
    **strict boolean** `confirm=true`. It rechecks live and complete saved-file
    revisions, serializes writers by project/document and rejects expired,

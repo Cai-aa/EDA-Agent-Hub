@@ -272,8 +272,13 @@ class ChildMCPTransport:
                 library = self.library_ids.get((target.session_id, parameters["device_id"]))
                 if not library:
                     raise EdaError("TARGET_MISMATCH", "Search the real library in this session before inspecting its device")
+                requested_library = parameters.get("library_id")
+                if requested_library is not None and requested_library != library:
+                    raise EdaError("TARGET_MISMATCH", "Requested library_uuid does not match the searched library readback")
                 value = await self._source(target.session_id, native128.LIBRARY_DEVICE, {**args, "library_id": library})
-                return {**base, **value, "placement_pin_map": "unverified"}
+                eligibility = native128.placement_eligibility(value.get("device"), value.get("geometry"))
+                return {**base, **value, "placement_eligibility": eligibility,
+                        "placement_pin_map": "symbol_geometry_verified" if eligibility["eligible"] else "unverified"}
         raise EdaError("UNSUPPORTED_CAPABILITY", "No calibrated native reader for this operation")
 
     async def write_capabilities(self, target: Target) -> dict:
@@ -294,23 +299,58 @@ class ChildMCPTransport:
             raise EdaError("UNSUPPORTED_CAPABILITY", "Required write/save/disk/canvas/reload capabilities are unavailable")
         if state.get("pendingDocs") != [] or state.get("pendingManifest") is not False:
             raise EdaError("SOURCE_CHANGED", "Wait for external pending writes before previewing")
+        extended = result.get("extended") if isinstance(result.get("extended"), dict) else {}
         return {"set_component_properties": True, "move_component": True,
-                "place_component": False, "connect_pins": False}
+                "place_component": extended.get("place_component") == ["function"] * 3,
+                "connect_pins": extended.get("connect_pins") == ["function"] * 2}
 
     async def mutate(self, target: Target, operation: dict, expected: dict, *, expires_at: str) -> dict:
         guard("apply_change", confirm=True, mode=self.settings.mode)
         if not self.vendor_profile or target.connection_epoch != self.epoch:
             raise EdaError("TARGET_MISMATCH", "Native epoch/profile changed")
+        expires_at_ms = int(datetime.fromisoformat(expires_at).timestamp() * 1000)
+        action = operation.get("action")
         async with self.lock:
-            result = await self._source(target.session_id, native128.UPDATE,
-                {"project_id": target.project_id, "document_id": target.document_id, "expected": expected,
-                 "expires_at_ms": int(datetime.fromisoformat(expires_at).timestamp() * 1000), **operation})
-            value = native128.envelope(result)
-            component = next((c for c in expected["components"] if c["primitiveId"] == operation["component_id"]), {})
-            if (not isinstance(value, dict) or set(value) != {"primitiveId", "designator"}
-                    or value.get("primitiveId") != operation["component_id"] or value.get("designator") != component.get("designator")):
-                raise EdaError("OUTCOME_UNKNOWN", "Source update did not return the exact planned object; do not retry")
-            return value
+            if action in {None, "set_component_properties", "move_component"}:
+                result = await self._source(target.session_id, native128.UPDATE,
+                    {"project_id": target.project_id, "document_id": target.document_id, "expected": expected,
+                     "expires_at_ms": expires_at_ms, **operation})
+                value = native128.envelope(result)
+                component = next((c for c in expected["components"] if c["primitiveId"] == operation["component_id"]), {})
+                if (not isinstance(value, dict) or set(value) != {"primitiveId", "designator"}
+                        or value.get("primitiveId") != operation["component_id"] or value.get("designator") != component.get("designator")):
+                    raise EdaError("OUTCOME_UNKNOWN", "Source update did not return the exact planned object; do not retry")
+                return value
+            if action == "place_component":
+                result = await self._source(target.session_id, native128.PLACE,
+                    {"project_id": target.project_id, "document_id": target.document_id, "expected": expected,
+                     "expires_at_ms": expires_at_ms, **operation})
+                value = native128.envelope(result)
+                existing_ids = {c["primitiveId"] for c in expected.get("components", [])}
+                if (not isinstance(value, dict) or set(value) != {"primitiveId", "designator"}
+                        or not isinstance(value.get("primitiveId"), str) or not value["primitiveId"]
+                        or value["primitiveId"] in existing_ids
+                        or not isinstance(value.get("designator"), str) or not value["designator"]
+                        or (operation.get("designator") and value["designator"] != operation["designator"])):
+                    raise EdaError("OUTCOME_UNKNOWN", "Source placement did not return a valid new component; do not retry")
+                return value
+            if action == "connect_pins":
+                result = await self._source(target.session_id, native128.CONNECT,
+                    {"project_id": target.project_id, "document_id": target.document_id, "expected": expected,
+                     "expires_at_ms": expires_at_ms, "wires": operation["wires"]})
+                value = native128.envelope(result)
+                wires = value.get("wires") if isinstance(value, dict) else None
+                planned = operation["wires"]
+                if (not isinstance(wires, list) or len(wires) != len(planned)
+                        or any(not isinstance(w, dict) or not isinstance(w.get("primitiveId"), str) or not w["primitiveId"]
+                               or not isinstance(w.get("net"), str) for w in wires)
+                        or len({w["primitiveId"] for w in wires}) != len(wires)):
+                    raise EdaError("OUTCOME_UNKNOWN", "Source wire creation did not return the planned wires; do not retry")
+                for spec, created in zip(planned, wires):
+                    if spec.get("net") and created["net"].upper() != spec["net"].upper():
+                        raise EdaError("OUTCOME_UNKNOWN", "Source wire net name did not match the planned net; do not retry")
+                return value
+            raise EdaError("UNSUPPORTED_CAPABILITY", "Unregistered controlled-write action")
 
     async def persist(self, target: Target) -> dict:
         guard("save_and_verify", confirm=True, mode=self.settings.mode)

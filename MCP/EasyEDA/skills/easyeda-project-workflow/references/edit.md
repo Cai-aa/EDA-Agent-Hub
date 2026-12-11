@@ -5,12 +5,22 @@ must explicitly configure controlled_write and native MCP opt-in. Capability
 baseline is fully probed V4.1.118+; only the measured 4.1.128 profile is accepted.
 A local folder project must be inside the configured workspace.
 
-1. Bind the exact active schematic page and read real component IDs/pins.
-2. Preview one set_component_properties operation (business properties only) or
-   move_component (unconnected component only, x/y in 0.01-inch units). Preserve
-   returned preview_id, target_digest, base_revision, operations_hash, epoch,
-   expiry and expected differences, including inherited-property materialization.
-   Preview never writes and is not approval.
+1. Bind the exact active schematic page and read real component IDs/pins (and for
+   `place_component`, first call `easyeda_search_library` and
+   `easyeda_inspect_library_device` in the same session to obtain verified
+   `library_uuid`/`device_uuid` and `placement_eligibility.eligible == true`).
+2. Preview one certified schematic operation:
+   - `set_component_properties` (bounded business properties only; reserved fields immutable)
+   - `move_component` (unconnected single-part component only, x/y in 0.01-inch units)
+   - `place_component` (single-part electrical component from in-session library
+     readback, x/y in 0.01-inch units, rotation 0/90/180/270, optional mirror/designator/properties)
+   - `connect_pins` (same-page real pin endpoints by `component_id` + `pin` + optional
+     `unit`/`page`; never guess pin coordinates; optional `net`, `strategy` in
+     `auto|wire|net_label`, and orthogonal `waypoints` for `wire`)
+   Preserve returned preview_id, target_digest, base_revision, operations_hash,
+   epoch, expiry and expected differences (including inherited-property
+   materialization, expected placed pins/library import categories, or planned
+   wire routes and target net). Preview never writes and is not approval.
    Direct native up-axis single-part storage and the measured canonical folder
    identity must match; opaque target storage or multipart propagation is refused.
 3. Apply with the same binding/preview/digest/revision and strict boolean
@@ -19,14 +29,17 @@ A local folder project must be inside the configured workspace.
    changed target/page/revision/epoch or another pending write are rejected.
 4. Apply success is not saved success. Submit save_and_verify with the same
    fields and confirmation. Require explicit save, official disk and canvas waits,
-   protected tab reload, uncached Source/netlist and whole-project atom checks.
+   protected tab reload, uncached Source/netlist and whole-project atom checks
+   (including provenance-bound library copies for `place_component`, and official
+   `SCH_Netlist` same-net verification for `connect_pins`).
 5. Report execution, verification, persistence and engineering checks separately.
    Request a current review/Delta if engineering checks are needed; save verification
    itself does not certify DRC or manufacture.
 
-Placement and connect_pins remain UNSUPPORTED_CAPABILITY: full library pin-pad /
-allocation / wiring atom planning is not certified. Connected movement does not
-silently reroute wires. Never use raw JS/GUI/shell or another transport as fallback.
+Connected movement, cross-page wiring, multi-part placement/wiring, merging
+conflicting existing nets, connecting to anonymous `$...` auto-nets, and all PCB
+writes remain UNSUPPORTED_CAPABILITY. Never use raw JS/GUI/shell or another
+transport as fallback.
 
 Timeout/disconnection means OUTCOME_UNKNOWN, no automatic retry and a document
 server-wide write fence, including queued other-document requests and save/reload.

@@ -175,3 +175,66 @@ def test_real_netlist_pin_info_map_not_invented_nets():
     with pytest.raises(EdaError) as exc:
         native128.normalize_netlist(json.dumps(data), target, components)
     assert exc.value.code == "UNSUPPORTED_CAPABILITY"
+
+
+@pytest.mark.parametrize("rot,mir,expected", [
+    (0, False, (280, 210)),
+    (90, False, (290, 180)),
+    (180, False, (320, 190)),
+    (270, False, (310, 220)),
+    (0, True, (320, 210)),
+    (90, True, (310, 180)),
+    (180, True, (280, 190)),
+    (270, True, (290, 220)),
+])
+def test_transform_pin_matches_measured_41128_geometry(rot, mir, expected):
+    # Measured on IT-1187C15-250G pin 1 (-20, 10) placed at (300, 200).
+    assert native128.transform_pin(-20, 10, 300, 200, rot, mir) == expected
+
+
+def test_placement_eligibility_rules():
+    good_dev = {"association": {"symbol": {"type": 2, "uuid": "s", "libraryUuid": "l"},
+                                "footprint": {"uuid": "f", "libraryUuid": "l"}}, "subPartNames": ["P.1"]}
+    good_geom = {"pins": [{"pinNumber": "1", "pinName": "A", "x": -10, "y": 0, "side": "left"}]}
+    res = native128.placement_eligibility(good_dev, good_geom)
+    assert res["eligible"] is True and res["footprint_associated"] is True and res["sub_part_name"] == "P.1"
+    bad_multi = {**good_dev, "subPartNames": ["A", "B"]}
+    assert native128.placement_eligibility(bad_multi, good_geom)["eligible"] is False
+    bad_sym = {**good_dev, "association": {"symbol": {"type": 18, "uuid": "s", "libraryUuid": "l"}}}
+    assert native128.placement_eligibility(bad_sym, good_geom)["eligible"] is False
+    dup_geom = {"pins": [{"pinNumber": "1", "pinName": "A", "x": -10, "y": 0},
+                         {"pinNumber": "1", "pinName": "B", "x": 10, "y": 0}]}
+    assert native128.placement_eligibility(good_dev, dup_geom)["eligible"] is False
+
+
+def test_mutate_place_and_connect_bad_responses_are_outcome_unknown():
+    from unittest.mock import AsyncMock
+    async def run():
+        transport = ChildMCPTransport(Settings(mode="controlled_write"))
+        transport.vendor_profile = True
+        target = Target(project_id="p", document_id="d", session_id="s", transport="native",
+                        document_kind="SCH_PAGE", connection_epoch=transport.epoch)
+        # place_component returning an existing primitiveId or mismatched designator -> OUTCOME_UNKNOWN
+        transport._source = AsyncMock(return_value={"ok": True, "value": {"primitiveId": "c1", "designator": "R9"}})
+        with pytest.raises(EdaError) as exc:
+            await transport.mutate(target, {"action": "place_component", "library_uuid": "l", "device_uuid": "dv",
+                                            "device_name": "N", "x": 10, "y": 20, "rotation": 0, "mirror": False, "designator": "R9"},
+                                   {"components": [{"primitiveId": "c1", "designator": "R1"}]},
+                                   expires_at="2099-01-01T00:00:00+00:00")
+        assert exc.value.code == "OUTCOME_UNKNOWN"
+        # connect_pins returning wrong wire count or mismatched net -> OUTCOME_UNKNOWN
+        transport._source = AsyncMock(return_value={"ok": True, "value": {"wires": [{"primitiveId": "w1", "net": "WRONG"}]}})
+        with pytest.raises(EdaError) as exc2:
+            await transport.mutate(target, {"action": "connect_pins", "wires": [{"line": [[0, 0], [10, 0]], "net": "EXPECTED"}]},
+                                   {"components": []}, expires_at="2099-01-01T00:00:00+00:00")
+        assert exc2.value.code == "OUTCOME_UNKNOWN"
+        # write_capabilities checks extended method arrays
+        transport._source = AsyncMock(return_value={
+            "methods": ["function"] * 8,
+            "extended": {"place_component": ["function"] * 3, "connect_pins": ["function", "undefined"]},
+            "persist": {"ok": True, "value": {"isFolder": True, "pendingDocs": [], "pendingManifest": False}},
+        })
+        caps = await transport.write_capabilities(target)
+        assert caps == {"set_component_properties": True, "move_component": True,
+                        "place_component": True, "connect_pins": False}
+    asyncio.run(run())
