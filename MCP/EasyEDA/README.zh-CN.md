@@ -9,29 +9,37 @@
 
 ## 已上线与未覆盖边界
 
-- 21 个工具、2 个资源；精确绑定工程、会话、文档及 connection epoch。
+- 23 个工具、2 个资源；精确绑定工程、会话、文档及 connection epoch。
 - Windows **JLCEDA 4.1.128.eafc08c8** 真机校准：官方 CLI/MCP、原理图 Source 对象与
   引脚几何、`eda.sch_Netlist` 权威网表、原生原理图 DRC、库检索/回读、**原生 PCB 只读**
-  （器件/焊盘/图层/板框/铜线过孔摘要、有界局部空间焊盘窗口
-  `easyeda_inspect_pcb_pad_neighborhood`、原生 `eda.pcb_Drc.checkDetailed` 与基线 Delta、
+  （器件/焊盘/图层/板框/铜线过孔覆铜飞线摘要、有界局部空间焊盘窗口
+  `easyeda_inspect_pcb_pad_neighborhood`、未连飞线观测与 DRC 交叉核对
+  `easyeda_inspect_pcb_open_connections`、不可变布线会话历史
+  `easyeda_get_pcb_routing_history`、原生 `eda.pcb_Drc.checkDetailed` 与基线 Delta、
   以及跨文档原理图-PCB 网表一致性核对）及双工程隔离。
   其他原生 profile 安全拒绝；旧 3.x 不启动，版本号不等于写入能力授权。
 - 真实文件夹工程的 `.eprj3` 是目录内的 **JSON 清单文件**；支持 `.esch2/.epcb2/.epan2/.ecfg`
   厂商头/对象载荷记录、DOCHEAD 分段、删除原子、键式 PAD_NET 身份及原理图单位。
   自有数组夹具兼容保留；未认证的位置数组/其他类型继续 opaque，**不宣称完整格式覆盖**。
-- 已上线 **六项受控写入动作**（均走 preview → apply(confirm=true) → save →
+- 已上线 **十项受控写入动作**（均走 preview → apply(confirm=true) → save →
   落盘/就绪 Barrier → 受控关页重开 → fresh 回读与全工程原子核验，并在关闭整个编辑器
   会话重开后复核）：
   - 原理图四项：`set_component_properties`、`move_component`、`place_component`、
     `connect_pins`；
-  - PCB 两项：
-    - **move_pcb_component**：仅允许未锁定且未连接铜皮走线/过孔的 PCB 封装移动、
-      显式旋转与顶/底层翻面，支持精确 Decimal `mil`/`mm` 单位转换、闭合板框范围守卫、
-      焊盘坐标预测及整工程 `.epcb2` 原子核验；
-    - **sync_schematic_to_pcb**：实测认证 `4.1.128` 无头无弹窗
-      `eda.pcb_Document.importChanges(schematicUuid, true)`，preview 展示与权威
-      `eda.sch_Netlist` 的逐器件/逐焊盘差异，落盘重载后核验 100% 器件与焊盘网络一致、
-      已有匹配封装位姿及铜皮/板框零破坏、以及 `.epcb2` 磁盘原子与库副本完整落盘。
+  - PCB 布局与同步两项：`move_pcb_component`（未锁定未连铜皮封装移动/旋转/顶底翻面）
+    与 `sync_schematic_to_pcb`（无头无弹窗 `importChanges` 与全量一致性核验）；
+  - PCB 受控布线、铺铜与会话回溯四项：
+    - **route_pcb_net**：100% 独立 Python 确定性有界算力预算（`work_budget`）2 层
+      正交/45° A* 路径规划器，支持强类型 `advice`（层偏置、避让区、线宽/间距/过孔规则）、
+      闭合板框边距与禁盘中孔守卫、失败或原生 DRC 拒收时输出结构化 `stuck_report`
+      （`boxed_in`/`no_legal_path`/`drc_violation`/`layer_limit`/`out_of_budget`/
+      `unsupported_topology` + `blocker_nets`）；默认 `verify_mode="refuse"` 写入后立刻跑
+      原生 `pcb_Drc.checkDetailed` 基线 Delta，新增 1 条 DRC 即立刻回滚；支持 `commit=false` 干跑。
+    - **pour_pcb_copper**：实测无弹窗 `pcb_PrimitivePour.create` +
+      `rebuildCopperRegionsByLayer`，支持顶/底层板框内缩或显式多边形铺铜、DRC Delta 拒收
+      回滚与 `.epcb2` `POUR`/`POURED` 落盘核验。
+    - **rip_pcb_net** 与 **rollback_routing_state**：不可变追加式会话历史
+      （`rt-0000`..`rt-NNNN`），铁律保护板内既有预布与锁定铜皮，严禁删除或篡改非本会话图元。
 - **制造包导出与独立校验闭环**（`easyeda_build_fabrication_package`，`effect="artifact_write"`）：
   可在 `read_only` 模式下安全执行且**零改动源工程**（导出前后全工程 SHA-256 哈希严格一致）。
   仅输出至受沙箱约束的 `EASYEDA_MCP_ARTIFACT_ROOT`（或工作区安全子目录，绝不写入源工程目录），
@@ -40,7 +48,8 @@
   经 Zip-Slip / 压缩炸弹安全解压与独立 Python 解析器逐项校验，最终生成逐文件 SHA-256
   `manifest.json` 并原子发布（`verified` 与 `diagnostic_only` 严格隔离；绝不自动下单或上传）。
 - **已连网/已连铜皮器件移动、已锁定 PCB 封装移动、跨页连线、多单元器件放置/连线、
-  PCB 走线/覆铜、原生拼板读写、Gateway 与外部自动下单/上传** 仍为 `UNSUPPORTED_CAPABILITY`。
+  厂商黑盒自动布线（`submit_routing_job` / `autoRouting`）、4 层及以上内电层布线、
+  原生拼板读写、Gateway 与外部自动下单/上传** 仍为 `UNSUPPORTED_CAPABILITY`。
 
 权威连通性唯一来源是 `eda.sch_Netlist`；离线标签与几何不证明连通、NC 或 ERC/DRC 通过。
 Delta 审查区分历史、新增、已解决问题；截断、不可用或范围不匹配时保持 incomplete/unavailable。
@@ -92,6 +101,9 @@ $env:EASYEDA_MCP_NATIVE_MCP = "1"
    - 连线：`{"action":"connect_pins","from_pin":{"component_id":"器件A","pin":"2"},"to_pin":{"component_id":"器件B","pin":"1"},"net":"NET_LINK"}`
    - PCB 移动/旋转/翻面：`{"action":"move_pcb_component","component_id":"未锁定未连铜皮PCB器件ID","x":25.4,"y":25.4,"unit":"mm","rotation":90,"layer":"bottom"}`
    - 原理图→PCB 同步：`{"action":"sync_schematic_to_pcb"}`（需先在原理图页采集权威 `easyeda_query_schematic_nets`）
+   - PCB 受控布线：`{"action":"route_pcb_net","net":"MCP_TEST","advice":{"allowed_layers":["top","bottom"],"work_budget":25000},"verify_mode":"refuse","commit":true}`
+   - PCB 受控铺铜：`{"action":"pour_pcb_copper","net":"GND","layer":"bottom","inset_mm":0.5,"verify_mode":"refuse","commit":true}`
+   - 会话拆线与回溯：`{"action":"rip_pcb_net","net":"MCP_TEST","include_pours":true}` / `{"action":"rollback_routing_state","state_id":"rt-0001"}`
 2. `easyeda_apply_change` 提交同一 binding、preview_id、target_digest、base_revision 及
    **严格布尔值 confirm=true**。写前重查 live 与全工程文件修订，验证目标/页/epoch/有效期/
    单次消费/操作 Hash，同工程文档的别名绑定共享串行锁。

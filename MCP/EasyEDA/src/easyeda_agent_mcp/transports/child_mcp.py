@@ -22,7 +22,8 @@ from . import native128
 
 # Internal domain operation names, NOT vendor MCP tool names.
 PROFILE = frozenset({"list_sessions", "list_documents", "inspect_project", "inspect_document", "inspect_pins",
-                     "inspect_pcb_pad_neighborhood", "search_library", "inspect_library_device",
+                     "inspect_pcb_pad_neighborhood", "inspect_pcb_open_connections",
+                     "search_library", "inspect_library_device",
                      "query_schematic_nets", "check_design"})
 
 
@@ -339,8 +340,10 @@ class ChildMCPTransport:
         from ..pcb import (compare_schematic_pcb_parity, compute_pad_neighborhood,
                            extract_pcb_component_pins, format_pcb_document_view,
                            format_pcb_project_view, normalize_pcb_drc_check)
+        from ..routing import inspect_open_connections
         if operation not in {"inspect_project", "inspect_document", "inspect_pins",
-                             "inspect_pcb_pad_neighborhood", "check_design"}:
+                             "inspect_pcb_pad_neighborhood", "inspect_pcb_open_connections",
+                             "check_design"}:
             raise EdaError("UNSUPPORTED_CAPABILITY", f"Operation {operation} is not supported on a PCB binding")
         args = {"project_id": target.project_id, "document_id": target.document_id}
         async with self.lock:
@@ -369,6 +372,22 @@ class ChildMCPTransport:
                     limit=parameters.get("limit", 50),
                 )
                 return {**base, **window}
+            if operation == "inspect_pcb_open_connections":
+                drc_norm = None
+                if parameters.get("include_drc_cross_check", True):
+                    raw_check = await self._source(target.session_id, native128.PCB_CHECK, args)
+                    after = await self._source(target.session_id, native128.PCB_SNAPSHOT, args)
+                    if native128.pcb_snapshot_digest(after) != revision:
+                        raise EdaError("SOURCE_CHANGED", "PCB revision changed during open-connection DRC cross-check")
+                    drc_norm = normalize_pcb_drc_check(raw_check, target, revision)
+                report = inspect_open_connections(
+                    snapshot,
+                    drc_check=drc_norm,
+                    net=parameters.get("net"),
+                    offset=parameters.get("offset", 0),
+                    limit=parameters.get("limit", 100),
+                )
+                return {**base, **report}
             if operation == "check_design":
                 raw_check = await self._source(target.session_id, native128.PCB_CHECK, args)
                 after = await self._source(target.session_id, native128.PCB_SNAPSHOT, args)
@@ -397,7 +416,19 @@ class ChildMCPTransport:
             if state.get("pendingDocs") != [] or state.get("pendingManifest") is not False:
                 raise EdaError("SOURCE_CHANGED", "Wait for external pending writes before previewing")
             sync_ready = result.get("sync") == ["function", "function"] and bool((result.get("board") or {}).get("schematicUuid"))
-            return {"move_pcb_component": True, "sync_schematic_to_pcb": sync_ready}
+            routing = result.get("routing") if isinstance(result.get("routing"), list) else []
+            pour = result.get("pour") if isinstance(result.get("pour"), list) else []
+            route_ready = routing == ["function"] * 5
+            pour_ready = pour == ["function"] * 5 and route_ready
+            rip_ready = route_ready and len(pour) == 5 and pour[1] == "function" and pour[3] == "function"
+            return {
+                "move_pcb_component": True,
+                "sync_schematic_to_pcb": sync_ready,
+                "route_pcb_net": route_ready,
+                "pour_pcb_copper": pour_ready,
+                "rip_pcb_net": rip_ready,
+                "rollback_routing_state": pour_ready,
+            }
         if target.document_kind != "SCH_PAGE":
             raise EdaError("UNSUPPORTED_CAPABILITY", "Controlled writes require the measured native 4.1.128 schematic or PCB profile")
         try:
@@ -485,6 +516,53 @@ class ChildMCPTransport:
                 value = native128.envelope(result)
                 if not isinstance(value, dict) or value.get("imported") is not True or not isinstance(value.get("designators"), list):
                     raise EdaError("OUTCOME_UNKNOWN", "PCB importChanges did not return a verified sync summary; do not retry")
+                return value
+            if action == "route_pcb_net":
+                route_timeout = max(self.settings.timeout, 45.0)
+                result = await self._source(target.session_id, native128.PCB_ROUTE,
+                    {"project_id": target.project_id, "document_id": target.document_id, "expected": expected,
+                     "expires_at_ms": expires_at_ms,
+                     "lines": operation["lines"], "vias": operation["vias"],
+                     "verify_mode": operation["verify_mode"], "commit": operation["commit"]},
+                    timeout=route_timeout)
+                value = native128.envelope(result)
+                if not isinstance(value, dict) or not isinstance(value.get("committed"), bool) or not isinstance(value.get("rolledBack"), bool):
+                    raise EdaError("OUTCOME_UNKNOWN", "PCB route execution did not return a verified transaction summary; do not retry")
+                return value
+            if action == "pour_pcb_copper":
+                pour_timeout = max(self.settings.timeout, 60.0)
+                result = await self._source(target.session_id, native128.PCB_POUR,
+                    {"project_id": target.project_id, "document_id": target.document_id, "expected": expected,
+                     "expires_at_ms": expires_at_ms,
+                     "net": operation["net"], "layer": operation["layer"],
+                     "polygon_source": operation["polygon_source"],
+                     "fill_method": operation["fill_method"],
+                     "preserve_silos": operation["preserve_silos"],
+                     "pour_name": operation["pour_name"],
+                     "pour_priority": operation["pour_priority"],
+                     "line_width_mil": operation["line_width_mil"],
+                     "verify_mode": operation["verify_mode"], "commit": operation["commit"]},
+                    timeout=pour_timeout)
+                value = native128.envelope(result)
+                if not isinstance(value, dict) or not isinstance(value.get("committed"), bool) or not isinstance(value.get("rolledBack"), bool):
+                    raise EdaError("OUTCOME_UNKNOWN", "PCB copper pour execution did not return a verified transaction summary; do not retry")
+                return value
+            if action in {"rip_pcb_net", "rollback_routing_state"}:
+                rip_timeout = max(self.settings.timeout, 45.0)
+                result = await self._source(target.session_id, native128.PCB_RIP_OR_ROLLBACK,
+                    {"project_id": target.project_id, "document_id": target.document_id, "expected": expected,
+                     "expires_at_ms": expires_at_ms,
+                     "delete_line_ids": operation["delete_line_ids"],
+                     "delete_via_ids": operation["delete_via_ids"],
+                     "delete_pour_ids": operation["delete_pour_ids"],
+                     "restore_lines": operation.get("restore_lines") or [],
+                     "restore_vias": operation.get("restore_vias") or [],
+                     "restore_pours": operation.get("restore_pours") or [],
+                     "rebuild_layers": operation.get("rebuild_layers") or []},
+                    timeout=rip_timeout)
+                value = native128.envelope(result)
+                if not isinstance(value, dict) or not isinstance(value.get("deletedLineIds"), list):
+                    raise EdaError("OUTCOME_UNKNOWN", "PCB rip/rollback did not return a verified summary; do not retry")
                 return value
             raise EdaError("UNSUPPORTED_CAPABILITY", "Unregistered controlled-write action")
 

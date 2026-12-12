@@ -239,13 +239,42 @@ outlines.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
 const netsRaw=await eda.pcb_Net.getAllNets();
 const nets=(Array.isArray(netsRaw)?netsRaw:[]).map(n=>({net:String(n.net??''),length:n.length??null}));
 nets.sort((u,v)=>u.net.localeCompare(v.net));
+const poursRaw=typeof eda.pcb_PrimitivePour?.getAll==='function'?await eda.pcb_PrimitivePour.getAll():[];
+if(!Array.isArray(poursRaw)||poursRaw.length>2000) throw new Error('RESULT_TOO_LARGE');
+const pours=poursRaw.map(p=>({primitiveId:p.getState_PrimitiveId(),net:String(p.getState_Net()??''),
+ layer:p.getState_Layer(),pourName:String(p.getState_PourName()??''),
+ pourFillMethod:String(p.getState_PourFillMethod()??''),pourPriority:p.getState_PourPriority(),
+ preserveSilos:Boolean(p.getState_PreserveSilos()),lineWidth:p.getState_LineWidth(),
+ locked:Boolean(p.getState_PrimitiveLock()),source:p.getState_ComplexPolygon?.()?.getSource?.()??null}));
+pours.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
+const pouredRaw=typeof eda.pcb_PrimitivePoured?.getAll==='function'?await eda.pcb_PrimitivePoured.getAll():[];
+const poured=(Array.isArray(pouredRaw)?pouredRaw:[]).map(p=>({primitiveId:p.getState_PrimitiveId(),
+ pourPrimitiveId:String(p.getState_PourPrimitiveId()??''),fillCount:(p.getState_PourFills?.()??[]).length}));
+poured.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
+const ratItems=[];let ratTrunc=false;let ratTotal=0;
+if(typeof eda.pcb_Document?.getRatlines==='function'){
+ let cursor=undefined;
+ for(let pg=0;pg<10;pg++){
+  const opts=cursor?{limit:200,cursor}:{limit:200};
+  const r=await eda.pcb_Document.getRatlines(opts);
+  if(!r||!Array.isArray(r.items)) break;
+  for(const it of r.items) ratItems.push({primitiveId:String(it.primitiveId??''),net:String(it.net??''),
+   startId:String(it.startId??''),endId:String(it.endId??''),start:it.start,end:it.end,
+   length:it.length,locked:Boolean(it.locked)});
+  if(typeof r.total==='number') ratTotal=r.total;
+  if(!r.hasMore||!r.nextCursor){ratTrunc=false;break;}
+  cursor=r.nextCursor;ratTrunc=true;
+ }
+ ratItems.sort((u,v)=>u.primitiveId.localeCompare(v.primitiveId));
+}
+const ratlines={items:ratItems,total:ratTotal||ratItems.length,truncated:ratTrunc};
 const pcbNetlist=await eda.pcb_Net.getNetlist('JLCEDA');
 const finalFocus=await eda.dmt_SelectControl.getCurrentDocumentInfo();
 if(finalFocus?.uuid!==a.document_id||finalFocus?.parentProjectUuid!==a.project_id||finalFocus?.documentType!==3)
  throw new Error('TARGET_MISMATCH');
 return {current,pcb:{uuid:pcb.uuid,name:pcb.name,parentBoardName:pcb.parentBoardName??null},
  board:board?{uuid:board.uuid,name:board.name,schematicUuid:board.schematic?.uuid??null,schematicName:board.schematic?.name??null}:null,
- origin,layers,components,freePads,lines,arcs,vias,outlines,nets,pcbNetlist};
+ origin,layers,components,freePads,lines,arcs,vias,outlines,nets,pours,poured,ratlines,pcbNetlist};
 };
 """
 PCB_SNAPSHOT = PCB_PREAMBLE + PCB_SNAPSHOT_FUNCTION + "return await readPcbSnapshot();"
@@ -268,6 +297,12 @@ return {methods:[typeof eda.pcb_PrimitiveComponent.modify,typeof eda.pcb_Primiti
  typeof eda.sch_SourceDocument.getPersistState,typeof eda.dmt_EditorControl.closeDocument,
  typeof eda.dmt_EditorControl.openDocument,typeof eda.dmt_EditorControl.waitForDocumentReady],
  sync:[typeof eda.pcb_Document.importChanges,typeof eda.pcb_Drc.checkDetailed],
+ routing:[typeof eda.pcb_PrimitiveLine.create,typeof eda.pcb_PrimitiveLine.delete,
+  typeof eda.pcb_PrimitiveVia.create,typeof eda.pcb_PrimitiveVia.delete,
+  typeof eda.pcb_Drc.checkDetailed],
+ pour:[typeof eda.pcb_PrimitivePour?.create,typeof eda.pcb_PrimitivePour?.delete,
+  typeof eda.pcb_PrimitivePour?.rebuildCopperRegionsByLayer,typeof eda.pcb_PrimitivePoured?.delete,
+  typeof eda.pcb_MathPolygon?.createPolygon],
  board:board?{uuid:board.uuid,name:board.name,schematicUuid:board.schematic?.uuid??null}:null,
  persist:await eda.sch_SourceDocument.getPersistState({projectId:a.project_id})};
 """
@@ -318,6 +353,229 @@ if(!(await eda.dmt_EditorControl.closeDocument(current.tabId))) throw new Error(
 const tab=await eda.dmt_EditorControl.openDocument(a.document_id);
 if(!tab||!(await eda.dmt_EditorControl.waitForDocumentReady(tab,a.timeout_ms))) throw new Error('PERSISTENCE_UNVERIFIED: reload');
 return {saved,persist:state.value,reloaded:true};
+"""
+PCB_DRC_DELTA_HELPER = """
+const runDetailedDrc=async()=>{
+ try{
+  const r=await eda.pcb_Drc.checkDetailed({includeGroups:true});
+  const ok=Boolean(r&&typeof r.totalCount==='number'&&typeof r.failedItems==='number'&&Array.isArray(r.violations)
+   &&r.failedItems===0&&(r.state==='passed'||r.state==='failed')&&r.violations.length===r.totalCount);
+  return {ok,complete:ok,state:r?.state??'unknown',totalCount:r?.totalCount??0,failedItems:r?.failedItems??0,
+   violations:Array.isArray(r?.violations)?r.violations:[]};
+ }catch(err){
+  const msg=String(err?.message??err??'');
+  return {ok:false,complete:false,state:'incomplete',totalCount:0,failedItems:1,violations:[],message:msg};
+ }
+};
+const normViolationKey=(v)=>{
+ if(!v||typeof v!=='object') return JSON.stringify(v);
+ const c={};
+ for(const k of Object.keys(v).sort()){
+  if(k==='globalIndex'||k==='checkedAt') continue;
+  if(k==='position'&&v.position&&typeof v.position.x==='number'&&typeof v.position.y==='number'){
+   c.position={x:Math.round(v.position.x*100)/100,y:Math.round(v.position.y*100)/100};
+  }else{c[k]=v[k];}
+ }
+ return JSON.stringify(c);
+};
+const diffViolations=(beforeList,afterList)=>{
+ const counts=new Map();
+ for(const v of beforeList){const k=normViolationKey(v);counts.set(k,(counts.get(k)||0)+1);}
+ const intro=[];
+ for(const v of afterList){
+  const k=normViolationKey(v);
+  const n=counts.get(k)||0;
+  if(n>0) counts.set(k,n-1);
+  else intro.push(v);
+ }
+ return intro;
+};
+"""
+PCB_ROUTE = PCB_PREAMBLE + PCB_SNAPSHOT_FUNCTION + PCB_DRC_DELTA_HELPER + """
+const canonical=v=>JSON.stringify(v,(_,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
+const before=await readPcbSnapshot();
+if(canonical(before)!==canonical(a.expected)) throw new Error('SOURCE_CHANGED: snapshot drift');
+const focus=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if(focus?.uuid!==a.document_id||focus?.parentProjectUuid!==a.project_id||focus?.documentType!==3) throw new Error('TARGET_MISMATCH');
+if(!Number.isFinite(a.expires_at_ms)||Date.now()>=a.expires_at_ms) throw new Error('STALE_PREVIEW');
+const drcBefore=await runDetailedDrc();
+if(a.verify_mode==='refuse'&&!drcBefore.ok) throw new Error('CHECK_ERROR: baseline PCB DRC is incomplete');
+const lineIdsBefore=new Set((await eda.pcb_PrimitiveLine.getAll()).map(l=>l.getState_PrimitiveId()));
+const viaIdsBefore=new Set((await eda.pcb_PrimitiveVia.getAll()).map(v=>v.getState_PrimitiveId()));
+const createdLineIds=[];
+const createdViaIds=[];
+try{
+ // Measured 4.1.128: create vias BEFORE lines so JLCEDA binds line endpoints to vias in its connectivity graph.
+ for(const v of a.vias){
+  const res=await eda.pcb_PrimitiveVia.create(v.net,v.x,v.y,v.holeDiameter,v.diameter,0,null,null,false);
+  if(!res) throw new Error('VIA_CREATE_FAILED');
+  createdViaIds.push(res.getState_PrimitiveId());
+ }
+ for(const ln of a.lines){
+  const res=await eda.pcb_PrimitiveLine.create(ln.net,ln.layer,ln.startX,ln.startY,ln.endX,ln.endY,ln.width,false);
+  if(!res) throw new Error('ROUTE_CREATE_FAILED');
+  createdLineIds.push(res.getState_PrimitiveId());
+ }
+}catch(err){
+ const allL=(await eda.pcb_PrimitiveLine.getAll()).map(l=>l.getState_PrimitiveId()).filter(id=>!lineIdsBefore.has(id));
+ const allV=(await eda.pcb_PrimitiveVia.getAll()).map(v=>v.getState_PrimitiveId()).filter(id=>!viaIdsBefore.has(id));
+ if(allL.length) await eda.pcb_PrimitiveLine.delete(allL);
+ if(allV.length) await eda.pcb_PrimitiveVia.delete(allV);
+ throw err;
+}
+const allLinesAfter=await eda.pcb_PrimitiveLine.getAll();
+const allViasAfter=await eda.pcb_PrimitiveVia.getAll();
+const afterLineSet=new Set(allLinesAfter.map(l=>l.getState_PrimitiveId()));
+const afterViaSet=new Set(allViasAfter.map(v=>v.getState_PrimitiveId()));
+const newLines=allLinesAfter.filter(l=>!lineIdsBefore.has(l.getState_PrimitiveId()));
+const newVias=allViasAfter.filter(v=>!viaIdsBefore.has(v.getState_PrimitiveId()));
+const newLineIds=newLines.map(l=>l.getState_PrimitiveId());
+const newViaIds=newVias.map(v=>v.getState_PrimitiveId());
+const lostPreLine=[...lineIdsBefore].filter(id=>!afterLineSet.has(id));
+const lostPreVia=[...viaIdsBefore].filter(id=>!afterViaSet.has(id));
+if(lostPreLine.length||lostPreVia.length){
+ if(newLineIds.length) await eda.pcb_PrimitiveLine.delete(newLineIds);
+ if(newViaIds.length) await eda.pcb_PrimitiveVia.delete(newViaIds);
+ throw new Error('SOURCE_CHANGED: pre-existing copper primitive mutated unexpectedly during route');
+}
+const drcAfter=await runDetailedDrc();
+const introduced=(drcBefore.ok&&drcAfter.ok)?diffViolations(drcBefore.violations,drcAfter.violations):[];
+const resolved=(drcBefore.ok&&drcAfter.ok)?diffViolations(drcAfter.violations,drcBefore.violations):[];
+const drcRejected=(!drcAfter.ok||introduced.length>0);
+const mustRollback=(a.commit===false)||(a.verify_mode==='refuse'&&drcRejected);
+if(mustRollback){
+ if(newLineIds.length) await eda.pcb_PrimitiveLine.delete(newLineIds);
+ if(newViaIds.length) await eda.pcb_PrimitiveVia.delete(newViaIds);
+ const remL=(await eda.pcb_PrimitiveLine.getAll()).map(l=>l.getState_PrimitiveId()).filter(id=>!lineIdsBefore.has(id));
+ const remV=(await eda.pcb_PrimitiveVia.getAll()).map(v=>v.getState_PrimitiveId()).filter(id=>!viaIdsBefore.has(id));
+ if(remL.length||remV.length) throw new Error('ROLLBACK_INCOMPLETE');
+ return {ok:true,value:{committed:false,dryRun:a.commit===false,refused:a.commit!==false&&drcRejected,rolledBack:true,
+  wouldRefuse:drcRejected,drcBefore:{state:drcBefore.state,totalCount:drcBefore.totalCount,complete:drcBefore.complete},
+  drcAfter:{state:drcAfter.state,totalCount:drcAfter.totalCount,complete:drcAfter.complete},
+  introducedViolations:introduced,resolvedViolations:resolved,createdLines:[],createdVias:[],
+  plannedLineCount:a.lines.length,plannedViaCount:a.vias.length}};
+}
+return {ok:true,value:{committed:true,dryRun:false,refused:false,rolledBack:false,wouldRefuse:drcRejected,
+ drcBefore:{state:drcBefore.state,totalCount:drcBefore.totalCount,complete:drcBefore.complete},
+ drcAfter:{state:drcAfter.state,totalCount:drcAfter.totalCount,complete:drcAfter.complete},
+ introducedViolations:introduced,resolvedViolations:resolved,
+ createdLines:newLines.map(l=>({primitiveId:l.getState_PrimitiveId(),net:String(l.getState_Net()??''),
+  layer:l.getState_Layer(),startX:l.getState_StartX(),startY:l.getState_StartY(),
+  endX:l.getState_EndX(),endY:l.getState_EndY(),width:l.getState_LineWidth()})),
+ createdVias:newVias.map(v=>({primitiveId:v.getState_PrimitiveId(),net:String(v.getState_Net()??''),
+  x:v.getState_X(),y:v.getState_Y(),holeDiameter:v.getState_HoleDiameter(),diameter:v.getState_Diameter()}))}};
+"""
+PCB_POUR = PCB_PREAMBLE + PCB_SNAPSHOT_FUNCTION + PCB_DRC_DELTA_HELPER + """
+const canonical=v=>JSON.stringify(v,(_,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
+const before=await readPcbSnapshot();
+if(canonical(before)!==canonical(a.expected)) throw new Error('SOURCE_CHANGED: snapshot drift');
+const focus=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if(focus?.uuid!==a.document_id||focus?.parentProjectUuid!==a.project_id||focus?.documentType!==3) throw new Error('TARGET_MISMATCH');
+if(!Number.isFinite(a.expires_at_ms)||Date.now()>=a.expires_at_ms) throw new Error('STALE_PREVIEW');
+const drcBefore=await runDetailedDrc();
+if(a.verify_mode==='refuse'&&!drcBefore.ok) throw new Error('CHECK_ERROR: baseline PCB DRC is incomplete');
+const polygon=eda.pcb_MathPolygon.createPolygon(a.polygon_source);
+if(!polygon) throw new Error('INVALID_ARGUMENT: createPolygon returned empty');
+const pour=await eda.pcb_PrimitivePour.create(a.net,a.layer,polygon,a.fill_method,a.preserve_silos,a.pour_name,a.pour_priority,a.line_width_mil,false);
+if(!pour) throw new Error('POUR_CREATE_FAILED');
+const pourId=pour.getState_PrimitiveId();
+const deletePourAndFill=async()=>{
+ const pdAll=await eda.pcb_PrimitivePoured.getAll();
+ const matchPd=(Array.isArray(pdAll)?pdAll:[]).filter(p=>p.getState_PourPrimitiveId()===pourId).map(p=>p.getState_PrimitiveId());
+ if(matchPd.length) await eda.pcb_PrimitivePoured.delete(matchPd);
+ await eda.pcb_PrimitivePour.delete([pourId]);
+};
+try{
+ await eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer(a.layer);
+}catch(err){
+ await deletePourAndFill();
+ throw err;
+}
+const pouredAll=await eda.pcb_PrimitivePoured.getAll();
+const matchedPoured=(Array.isArray(pouredAll)?pouredAll:[]).filter(p=>p.getState_PourPrimitiveId()===pourId);
+const rebuiltFillCount=matchedPoured.reduce((acc,p)=>acc+(p.getState_PourFills?.()??[]).length,0);
+const drcAfter=await runDetailedDrc();
+const introduced=(drcBefore.ok&&drcAfter.ok)?diffViolations(drcBefore.violations,drcAfter.violations):[];
+const resolved=(drcBefore.ok&&drcAfter.ok)?diffViolations(drcAfter.violations,drcBefore.violations):[];
+const drcRejected=(!drcAfter.ok||introduced.length>0);
+const mustRollback=(a.commit===false)||(a.verify_mode==='refuse'&&drcRejected);
+if(mustRollback){
+ await deletePourAndFill();
+ const remP=(await eda.pcb_PrimitivePour.getAll()).filter(p=>p.getState_PrimitiveId()===pourId);
+ if(remP.length) throw new Error('ROLLBACK_INCOMPLETE');
+ return {ok:true,value:{committed:false,dryRun:a.commit===false,refused:a.commit!==false&&drcRejected,rolledBack:true,
+  wouldRefuse:drcRejected,rebuiltFillCount,
+  drcBefore:{state:drcBefore.state,totalCount:drcBefore.totalCount,complete:drcBefore.complete},
+  drcAfter:{state:drcAfter.state,totalCount:drcAfter.totalCount,complete:drcAfter.complete},
+  introducedViolations:introduced,resolvedViolations:resolved,pour:null}};
+}
+return {ok:true,value:{committed:true,dryRun:false,refused:false,rolledBack:false,wouldRefuse:drcRejected,
+ rebuiltFillCount,
+ drcBefore:{state:drcBefore.state,totalCount:drcBefore.totalCount,complete:drcBefore.complete},
+ drcAfter:{state:drcAfter.state,totalCount:drcAfter.totalCount,complete:drcAfter.complete},
+ introducedViolations:introduced,resolvedViolations:resolved,
+ pour:{primitiveId:pourId,net:String(pour.getState_Net()??''),layer:pour.getState_Layer(),
+  fillMethod:String(pour.getState_PourFillMethod()??''),pourName:String(pour.getState_PourName()??''),
+  pourPriority:pour.getState_PourPriority(),preserveSilos:Boolean(pour.getState_PreserveSilos()),
+  lineWidth:pour.getState_LineWidth()}}};
+"""
+PCB_RIP_OR_ROLLBACK = PCB_PREAMBLE + PCB_SNAPSHOT_FUNCTION + """
+const canonical=v=>JSON.stringify(v,(_,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
+const before=await readPcbSnapshot();
+if(canonical(before)!==canonical(a.expected)) throw new Error('SOURCE_CHANGED: snapshot drift');
+const focus=await eda.dmt_SelectControl.getCurrentDocumentInfo();
+if(focus?.uuid!==a.document_id||focus?.parentProjectUuid!==a.project_id||focus?.documentType!==3) throw new Error('TARGET_MISMATCH');
+if(!Number.isFinite(a.expires_at_ms)||Date.now()>=a.expires_at_ms) throw new Error('STALE_PREVIEW');
+const delLines=Array.isArray(a.delete_line_ids)?a.delete_line_ids:[];
+const delVias=Array.isArray(a.delete_via_ids)?a.delete_via_ids:[];
+const delPours=Array.isArray(a.delete_pour_ids)?a.delete_pour_ids:[];
+const lineMap=new Map(before.lines.map(l=>[l.primitiveId,l]));
+const viaMap=new Map(before.vias.map(v=>[v.primitiveId,v]));
+const pourMap=new Map((before.pours||[]).map(p=>[p.primitiveId,p]));
+for(const id of delLines){const x=lineMap.get(id);if(!x) throw new Error('TARGET_MISMATCH');if(x.locked) throw new Error('LOCKED_COMPONENT');}
+for(const id of delVias){const x=viaMap.get(id);if(!x) throw new Error('TARGET_MISMATCH');if(x.locked) throw new Error('LOCKED_COMPONENT');}
+for(const id of delPours){const x=pourMap.get(id);if(!x) throw new Error('TARGET_MISMATCH');if(x.locked) throw new Error('LOCKED_COMPONENT');}
+if(delPours.length){
+ const delPourSet=new Set(delPours);
+ const pdAll=await eda.pcb_PrimitivePoured.getAll();
+ const pdIds=(Array.isArray(pdAll)?pdAll:[]).filter(p=>delPourSet.has(p.getState_PourPrimitiveId())).map(p=>p.getState_PrimitiveId());
+ if(pdIds.length) await eda.pcb_PrimitivePoured.delete(pdIds);
+ await eda.pcb_PrimitivePour.delete(delPours);
+}
+if(delLines.length) await eda.pcb_PrimitiveLine.delete(delLines);
+if(delVias.length) await eda.pcb_PrimitiveVia.delete(delVias);
+const restoredVias=[];
+for(const spec of (a.restore_vias||[])){
+ const v=await eda.pcb_PrimitiveVia.create(spec.net,spec.x,spec.y,spec.holeDiameter,spec.diameter,0,null,null,false);
+ if(!v) throw new Error('RESTORE_FAILED');
+ restoredVias.push({item_key:spec.item_key,primitiveId:v.getState_PrimitiveId(),net:String(v.getState_Net()??''),
+  x:v.getState_X(),y:v.getState_Y(),holeDiameter:v.getState_HoleDiameter(),diameter:v.getState_Diameter()});
+}
+const restoredLines=[];
+for(const spec of (a.restore_lines||[])){
+ const l=await eda.pcb_PrimitiveLine.create(spec.net,spec.layer,spec.startX,spec.startY,spec.endX,spec.endY,spec.width,false);
+ if(!l) throw new Error('RESTORE_FAILED');
+ restoredLines.push({item_key:spec.item_key,primitiveId:l.getState_PrimitiveId(),net:String(l.getState_Net()??''),
+  layer:l.getState_Layer(),startX:l.getState_StartX(),startY:l.getState_StartY(),
+  endX:l.getState_EndX(),endY:l.getState_EndY(),width:l.getState_LineWidth()});
+}
+const restoredPours=[];
+for(const spec of (a.restore_pours||[])){
+ const poly=eda.pcb_MathPolygon.createPolygon(spec.polygon_source);
+ const p=await eda.pcb_PrimitivePour.create(spec.net,spec.layer,poly,spec.fill_method,spec.preserve_silos,spec.pour_name,spec.pour_priority,spec.line_width_mil,false);
+ if(!p) throw new Error('RESTORE_FAILED');
+ restoredPours.push({item_key:spec.item_key,primitiveId:p.getState_PrimitiveId(),net:String(p.getState_Net()??''),
+  layer:p.getState_Layer(),fillMethod:String(p.getState_PourFillMethod()??''),pourName:String(p.getState_PourName()??''),
+  pourPriority:p.getState_PourPriority(),preserveSilos:Boolean(p.getState_PreserveSilos()),lineWidth:p.getState_LineWidth()});
+}
+if(Array.isArray(a.rebuild_layers)&&a.rebuild_layers.length){
+ const curPours=await eda.pcb_PrimitivePour.getAll();
+ const layersWithPours=new Set((Array.isArray(curPours)?curPours:[]).map(p=>p.getState_Layer()));
+ const toRebuild=a.rebuild_layers.filter(l=>layersWithPours.has(l));
+ if(toRebuild.length) await eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer(toRebuild);
+}
+return {ok:true,value:{deletedLineIds:delLines,deletedViaIds:delVias,deletedPourIds:delPours,
+ restoredLines,restoredVias,restoredPours}};
 """
 PCB_FABRICATION_PREFLIGHT = PCB_PREAMBLE + """
 const ready=await eda.dmt_EditorControl.waitForDocumentReady(current.tabId,a.timeout_ms??10000);

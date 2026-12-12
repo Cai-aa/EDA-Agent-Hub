@@ -11,13 +11,16 @@ Delivered:
 
 - Actual CLI doc flags, CLI vs MCP envelopes, native --mcp stdio handshake and
   three generic upstream descriptors calibrated; only fixed internal templates
-  translate to the 21 typed downstream tools. No agent JS/eval/shell forwarding.
+  translate to the 23 typed downstream tools. No agent JS/eval/shell forwarding.
 - Exact build/profile and legacy/unknown fail-closed gates; explicit native opt-in.
 - Real schematic Source objects/pins, library search/device association/geometry,
   official JLCEDA netlist pinInfoMap, detailed schematic DRC, **native PCB reads**
   (components, real pads with `getConnectedPrimitives(false)`, active layers,
-  layer-11 board outlines, copper lines/arcs/vias, bounded local spatial pad
-  neighborhood window `easyeda_inspect_pcb_pad_neighborhood`, detailed PCB DRC
+  layer-11 board outlines, copper lines/arcs/vias/pours/poured, paginated native
+  ratlines via `eda.pcb_Document.getRatlines`, bounded local spatial pad
+  neighborhood window `easyeda_inspect_pcb_pad_neighborhood`, open-connection
+  diagnostics + DRC cross-check `easyeda_inspect_pcb_open_connections`, immutable
+  session routing history `easyeda_get_pcb_routing_history`, detailed PCB DRC
   `eda.pcb_Drc.checkDetailed` with fail-closed `INCOMPLETE_RESULT`/truncation
   handling, cross-document schematic-to-PCB netlist parity), two-project
   isolation and baseline Delta coverage. Pure reads require official readiness
@@ -27,21 +30,40 @@ Delivered:
   DOCHEAD IDs/domains, nullable attributes, tombstones, EOF delimiter variant,
   schematic units/LINE geometry and keyed PAD_NET mapping. New sanitized native
   fixture includes a connected schematic, PCB footprint and panel.
-- V1 preview/confirm/current-project policy and **six live-certified actions**
+- Current-project preview/confirm policy and **ten live-certified actions**
   on the measured 4.1.128 profile:
-  - Schematic (`set_component_properties`, `move_component`, `place_component`,
-    `connect_pins`) — all four live-certified with whole-project `.esch2` atom
+  - Schematic (4): `set_component_properties`, `move_component`, `place_component`,
+    `connect_pins` — all four live-certified with whole-project `.esch2` atom
     and official `SCH_Netlist` verification.
-  - `move_pcb_component`: unlocked, unconnected PCB component move/rotation/
-    Top↔Bottom flip with exact `Decimal("0.0254")` `mil`/`mm` conversion, closed
-    board-outline containment guard, measured PCB pad transform verification, and
-    whole-project `.epcb2` atom checks (`COMPONENT`/`ATTR`/`DOCHEAD` only).
-  - `sync_schematic_to_pcb`: headless popup-free `eda.pcb_Document.importChanges(schematicUuid, true)`
-    gated by fresh disk-hash-verified authoritative `eda.sch_Netlist`, previewing
-    exact schematic-vs-PCB parity diff, preserving matched component poses and
-    copper/outline primitives, and verifying full post-sync parity + `.epcb2`
-    `COMPONENT`/`ATTR`/`PAD_NET` and imported library scopes.
-  All six actions enforce immutable hashes/target/revision/epoch/expiry,
+  - PCB layout & sync (2):
+    - `move_pcb_component`: unlocked, unconnected PCB component move/rotation/
+      Top↔Bottom flip with exact `Decimal("0.0254")` `mil`/`mm` conversion, closed
+      board-outline containment guard, measured PCB pad transform verification, and
+      whole-project `.epcb2` atom checks (`COMPONENT`/`ATTR`/`DOCHEAD` only).
+    - `sync_schematic_to_pcb`: headless popup-free `eda.pcb_Document.importChanges(schematicUuid, true)`
+      gated by fresh disk-hash-verified authoritative `eda.sch_Netlist`, previewing
+      exact schematic-vs-PCB parity diff, preserving matched component poses and
+      copper/outline primitives, and verifying full post-sync parity + `.epcb2`
+      `COMPONENT`/`ATTR`/`PAD_NET` and imported library scopes.
+  - PCB controlled routing, copper pour & transactional rollback (4):
+    - `route_pcb_net`: 100% independent Python deterministic bounded-budget
+      (`work_budget`) 2-layer orthogonal/45° A* router (`routing.py`) with
+      strong-typed `advice`, closed board-outline margin & via-in-pad guards,
+      via-before-line native creation order (empirically measured on 4.1.128 so
+      JLCEDA binds line-to-via connectivity immediately), native
+      `eda.pcb_Drc.checkDetailed` baseline Delta `verify_mode="refuse"` instant
+      rollback, `commit=false` dry-run, structured `stuck_report`, and fresh
+      `.epcb2` `LINE`/`VIA` whole-project atom verification.
+    - `pour_pcb_copper`: headless popup-free `eda.pcb_PrimitivePour.create` +
+      `eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer` (Top/Bottom layers,
+      inward-inset closed board outline or explicit `polygon_mm`) with DRC Delta
+      refuse/rollback, `commit=false` dry-run, and `.epcb2` `POUR`/`POURED` atom
+      verification.
+    - `rip_pcb_net` & `rollback_routing_state`: append-only immutable session
+      `RoutingHistory` (`rt-0000`..`rt-NNNN`) strictly deleting/restoring ONLY
+      session-tracked copper and refusing any deletion/modification of
+      pre-existing or locked board copper.
+  All ten actions enforce immutable hashes/target/revision/epoch/expiry,
   same-document locks plus global write admission, project-wide unsettled-edit
   protection, a server-wide uncertain-outcome fence, consumed previews, explicit
   save/disk+readiness barriers/protected tab reload/uncached model and whole-
@@ -68,10 +90,11 @@ Delivered:
   destroys every owned editor session and deletes its disposable project folders.
 
 **Do not claim connected-component movement (schematic or PCB with attached copper),
-locked PCB movement, cross-page/multi-part wiring, multi-part placement, PCB copper
-routing/pour, PCB pin-to-pad remapping, native panel engineering reads/writes,
-automated ordering/upload, full vendor format semantics, cross-platform live
-certification or manufacturer DFM/human engineering sign-off.**
+locked PCB movement, cross-page/multi-part wiring, multi-part placement, vendor
+black-box autorouting (`submit_routing_job` / `pcb_Document.autoRouting`),
+inner-layer/4+-layer routing, PCB pin-to-pad remapping, native panel engineering
+reads/writes, automated ordering/upload, full vendor format semantics,
+cross-platform live certification or manufacturer DFM/human engineering sign-off.**
 
 ## Commands and observed results
 
@@ -81,10 +104,10 @@ CPython **3.13.2**, MCP **2.3.0**, Pydantic **2.14.4**, pytest **9.2.0**.
 
 ```powershell
 MCP/EasyEDA/.venv/Scripts/python -m pytest MCP/EasyEDA/tests -q --tb=short
-# 269 passed, 4 skipped (all four live tests require explicit opt-in)
+# 279 passed, 5 skipped (all five live tests require explicit opt-in)
 
 MCP/EasyEDA/.venv/Scripts/python MCP/EasyEDA/stdio_smoke.py
-# stdio_ok=true tools=21 resources=2 offline_read_only=true
+# stdio_ok=true tools=23 resources=2 offline_read_only=true
 # source_unchanged=true writes_denied=true strict_confirm=true
 
 MCP/EasyEDA/.venv/Scripts/python -m compileall -q MCP/EasyEDA/src
@@ -98,13 +121,14 @@ MCP/EasyEDA/.venv/Scripts/python MCP/EasyEDA/probe_environment.py
 uv build --project MCP/EasyEDA --out-dir MCP/EasyEDA/dist
 # sdist + py3-none-any wheel built successfully (ignored output)
 
-# Explicit real editor integration, including actual OUTER stdio MCP (SCH + PCB + Sync + Fabrication):
+# Explicit real editor integration, including actual OUTER stdio MCP
+# (SCH + PCB Sync/Move + Routing/Pour/Rollback + Fabrication):
 $env:EASYEDA_MCP_LIVE_TEST='1'
 $env:EASYEDA_MCP_MODE='controlled_write'
 MCP/EasyEDA/.venv/Scripts/python -m pytest MCP/EasyEDA/tests/test_live_workflow.py -q -s --tb=short
 Remove-Item Env:EASYEDA_MCP_LIVE_TEST
 Remove-Item Env:EASYEDA_MCP_MODE
-# 4 passed in 464.45s (full four-test run; see log below)
+# 5 passed in 714.92s (full five-test run; see log below)
 
 git diff --check
 # clean
@@ -125,7 +149,7 @@ are ignored and excluded. Native fixture lines are pinned to LF in .gitattribute
 
 ## Real live evidence
 
-Observed complete log from the four-test run:
+Observed complete log from the five-test run:
 
 ```text
 LIVE readonly_hashes_unchanged=true dual_project_binding_isolated=true official_netlist_review=true
@@ -147,7 +171,16 @@ LIVE_FAB blocked_on_drc=true diagnostic_isolated=true source_unchanged_before_cl
 LIVE_FAB verified_package_with_step=true gerber_drill_bom_cpl_validated=true manifest_sha256_verified=true source_unchanged=true
 LIVE_FAB_STDIO outer_stdio_verified_package=true sandbox_escape_blocked=true source_unchanged=true
 LIVE_FAB owned_sessions_destroyed=true temporary_project_removed=true
-4 passed in 464.45s
+LIVE_ROUTE open_connections_and_readonly_hashes=true
+LIVE_ROUTE stuck_report_verified=true
+LIVE_ROUTE dry_run_rollback_verified=true
+LIVE_ROUTE two_layer_via_route_0_drc_verified=true
+LIVE_ROUTE pour_pcb_copper_rebuild_0_drc_verified=true
+LIVE_ROUTE rip_rollback_preexisting_protection_verified=true
+LIVE_ROUTE full_session_close_reopen_verified=true
+LIVE_ROUTE_STDIO full_chain_sch_sync_move_route_pour_0drc_fab_verified=true
+LIVE_ROUTE owned_sessions_destroyed=true temporary_projects_removed=true
+5 passed in 714.92s
 ```
 
 Test 1 runs the registered tool wrappers against real native child MCP on two
@@ -205,6 +238,23 @@ existence and SHA-256 digest matches in `manifest.json`, verifying zero source
 project hash drift before/after export, and repeating the verified fabrication
 package + sandbox `PATH_ESCAPE` rejection through a real outer Python `stdio`
 MCP `ClientSession`.
+
+Test 5 verifies the complete real-host PCB controlled routing, copper pour,
+structured Stuck Report, and immutable session rollback closed loop on 4.1.128:
+pure read-only `easyeda_inspect_pcb_open_connections` (native `getRatlines` +
+geometric MST + DRC `No Connection` cross-check, zero disk hash drift), deliberate
+`ROUTING_STUCK` (`layer_limit`) structured `stuck_report`, live `commit=false`
+dry-run + DRC Delta rollback, real 2-layer via-crossing `route_pcb_net` (with
+via-before-line creation order, `verify_mode="refuse"` DRC Delta = 0 introduced
+violations, 2 resolved `No Connection` errors, `rt-0001`), headless
+`pour_pcb_copper` + `rebuildCopperRegionsByLayer` (`rt-0002`, `rebuilt_fill_count >= 1`,
+0 introduced DRC errors), ironclad refusal to rip pre-existing `PRE_GUARD_NET`
+copper, `rip_pcb_net` (`rt-0003`) removing only session-tracked copper, branch
+`rollback_routing_state` (`rt-0003` -> `rt-0001` -> `rt-0004`) restoring exact
+2-layer track+vias without the pour, full editor-session close/reopen verification,
+and a real outer Python `stdio` MCP `ClientSession` end-to-end chain from
+**Schematic → Sync PCB → Move → Route → Pour → 0-DRC → Independently Verified
+Fabrication Package** (Gerber/Drill/BOM/CPL + SHA-256 manifest).
 
 Test setup only uses exact paths under newly created
 `TEMP/easyeda-mcp-live-test-*` directories. Native open returns a session before
@@ -308,8 +358,9 @@ incomplete/authoritative=false.
 2. Component moves are restricted to unconnected, single-part schematic
    components (with real pin membership) and unlocked, unconnected PCB
    components (`move_pcb_component`). Multipart/group propagation, connected
-   rerouting, PCB copper routing/pour, and native panel engineering reads/writes
-   remain unsupported (`UNSUPPORTED_CAPABILITY`).
+   rerouting, vendor black-box autorouting (`submit_routing_job` /
+   `pcb_Document.autoRouting`), inner-layer/4+-layer routing, and native panel
+   engineering reads/writes remain unsupported (`UNSUPPORTED_CAPABILITY`).
 3. The vendor has no revision-CAS transaction. Server locks, preflight file/live
    revisions and same-invocation target checks cannot prevent a hostile/concurrent
    same-user writer racing the final check. Quiesce other writers; undo is not a
@@ -318,11 +369,11 @@ incomplete/authoritative=false.
 4. Only the exact local Windows native profile is certified. Other V4 builds,
    macOS/Linux native hosts, cloud persistence, positional schemas and full format
    semantics require separate probes/tests. Old 3.x and unknown native profiles
-   remain safely closed. Gateway/Node and automated copper routing remain V2.
+   remain safely closed. Gateway/Node and vendor black-box autorouting remain unsupported.
    Local fabrication validation never replaces manufacturer DFM, impedance
    engineering, supply-chain procurement, or human engineering sign-off.
 5. Historical V3.2.186 help timeout and its safety fix remain in compatibility.md;
    it is not rewritten as a successful native probe.
 
-Only `MCP/EasyEDA` is changed. Local branch: `feat/easyeda-fabrication`; no
+Only `MCP/EasyEDA` is changed. Local branch: `feat/easyeda-pcb-routing`; no
 push, PR, GitHub/API or remote operation is performed.

@@ -848,7 +848,7 @@ def test_live_fabrication_package_and_outer_stdio(monkeypatch):
             async with ClientSession(read_stream, write_stream) as client:
                 await client.initialize()
                 tools = await client.list_tools()
-                assert len(tools.tools) == 21
+                assert len(tools.tools) == 23
 
                 async def call(tool_name, **kwargs):
                     raw = await client.call_tool(tool_name, kwargs)
@@ -902,3 +902,355 @@ def test_live_fabrication_package_and_outer_stdio(monkeypatch):
                 owned.remove(sid)
     assert not root.exists() and not owned
     print("LIVE_FAB owned_sessions_destroyed=true temporary_project_removed=true")
+
+
+def test_live_pcb_routing_pour_rollback_and_full_stdio_chain(monkeypatch):
+    """Real 4.1.128 PCB routing, stuck_report, dry-run, copper pour, rip/rollback,
+    pre-existing copper protection, full session reopen, and outer stdio full SCH->PCB->Route->Pour->0-DRC->Fab chain."""
+    if os.getenv("EASYEDA_MCP_MODE") != "controlled_write":
+        pytest.fail("Live routing test additionally requires EASYEDA_MCP_MODE=controlled_write")
+    import hashlib
+    import subprocess
+    import sys
+    import time
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    owned = set()
+    exe = select_installation(Settings())["exe"]
+
+    def cli(*args):
+        process = subprocess.run([exe, *args], shell=False, capture_output=True, timeout=120)
+        assert len(process.stdout) < 512_000
+        result = json.loads(process.stdout)
+        assert result.get("ok") is True, result
+        return result["value"]
+
+    def open_project(path):
+        result = cli("open", "--path", str(path), "--headless", "true")
+        owned.add(result["sessionId"])
+        return result["sessionId"]
+
+    def focus(sid, doc_id):
+        deadline = time.monotonic() + 45
+        while cli("invoke", "--session", sid, "--code", "return await eda.dmt_Project.getReadyState();") != "ready":
+            assert time.monotonic() < deadline
+            time.sleep(0.25)
+        return cli("invoke", "--session", sid, "--code", OPEN_PAGE, "--args", json.dumps({"page": doc_id}))
+
+    async def scenario_direct(root, project):
+        sid = open_project(project)
+        focus(sid, PAGE)
+        config = Settings(workspace=root, native_mcp=True, timeout=60, mode="controlled_write")
+        s = Sessions(config)
+        manager = ChangeManager(s)
+        monkeypatch.setattr(server, "settings", config)
+        monkeypatch.setattr(server, "sessions", s)
+        monkeypatch.setattr(server, "changes", manager)
+        try:
+            await server.easyeda_list_sessions(transport="native")
+            sch_bind = await server.easyeda_bind_target(session_id=sid, document_id=PAGE)
+            pcb_bind = await server.easyeda_bind_target(session_id=sid, document_id=PCB)
+            bs, bp = sch_bind["binding_id"], pcb_bind["binding_id"]
+
+            # 1. Read authoritative schematic netlist, then sync PCB
+            nets = await server.easyeda_query_schematic_nets(binding_id=bs)
+            assert nets["authoritative"] is True
+            focus(sid, PCB)
+
+            sync_p = await server.easyeda_preview_change(binding_id=bp, operation=ChangeOperation(action="sync_schematic_to_pcb"))
+            sync_req = {k: sync_p[k] for k in ("preview_id", "target_digest", "base_revision")}
+            assert (await server.easyeda_apply_change(binding_id=bp, **sync_req, confirm=True))["execution_status"] == "executed"
+            assert (await server.easyeda_save_and_verify(binding_id=bp, **sync_req, confirm=True))["persistence_status"] == "verified"
+
+            # Add closed board outline + place R1/R2/R3 cleanly inside + add 1 protected pre-existing copper track
+            setup_info = cli("invoke", "--session", sid, "--code", """
+                const comps = await eda.pcb_PrimitiveComponent.getAll();
+                const byDes = Object.fromEntries(comps.map(c => [c.getState_Designator(), c.getState_PrimitiveId()]));
+                await eda.pcb_PrimitiveComponent.modify(byDes['R1'], {x: 1000, y: 1000, rotation: 0, layer: 1});
+                await eda.pcb_PrimitiveComponent.modify(byDes['R2'], {x: 1300, y: 1000, rotation: 90, layer: 1});
+                await eda.pcb_PrimitiveComponent.modify(byDes['R3'], {x: 1600, y: 1000, rotation: 180, layer: 1});
+                const poly = eda.pcb_MathPolygon.createPolygon([200, 200, 'L', 2200, 200, 2200, 1800, 200, 1800, 200, 200]);
+                await eda.pcb_PrimitivePolyline.create('', 11, poly, 10, false);
+                // Protected pre-existing copper track far above components (y=1500)
+                const pre = await eda.pcb_PrimitiveLine.create('PRE_GUARD_NET', 1, 600, 1500, 1200, 1500, 10, false);
+                const proj = await eda.dmt_Project.getCurrentProjectInfo();
+                if (!(await eda.pcb_Document.save())) throw new Error('pcb save failed');
+                const pr = await eda.sch_SourceDocument.waitForPersistReady({projectId: proj.uuid, timeoutMs: 15000});
+                if (pr?.ok !== true) throw new Error('waitForPersistReady failed');
+                return {preLineId: pre.getState_PrimitiveId()};
+            """)
+            pre_line_id = setup_info["preLineId"]
+
+            # 2. Pure read-only open_connections + DRC cross-check + history (zero disk hash drift!)
+            before_ro = manifest(project, config)
+            open0 = await server.easyeda_inspect_pcb_open_connections(binding_id=bp, include_drc_cross_check=True)
+            assert open0["open_connection_count"] == 1
+            assert open0["open_nets"] == ["MCP_TEST"]
+            assert open0["drc_cross_check"]["consistent_with_open_connections"] is True
+            hist0 = await server.easyeda_get_pcb_routing_history(binding_id=bp)
+            assert hist0["protected_preexisting"]["line_count"] == 1
+            assert manifest(project, config) == before_ro
+            print("LIVE_ROUTE open_connections_and_readonly_hashes=true")
+
+            # 3. Deliberate stuck scenario: hard avoid region sealing Top Layer between R1 (25.4mm) and R2 (33.02mm)
+            stuck = await server.easyeda_preview_change(binding_id=bp, operation=ChangeOperation(
+                action="route_pcb_net",
+                net="MCP_TEST",
+                advice={
+                    "allowed_layers": ["top"],
+                    "avoid_regions": [{
+                        "min_x_mm": 28.0, "max_x_mm": 30.0,
+                        "min_y_mm": 5.0, "max_y_mm": 46.0,
+                        "layer": "top", "mode": "hard",
+                    }],
+                    "grid_step_mm": 0.5,
+                    "work_budget": 15000,
+                },
+            ))
+            assert stuck["ok"] is False and stuck["error"]["code"] == "ROUTING_STUCK"
+            assert stuck["stuck_report"]["reason_code"] == "layer_limit"
+            assert stuck["stuck_report"]["congested_region_mm"] is not None
+            assert manifest(project, config) == before_ro
+            print("LIVE_ROUTE stuck_report_verified=true")
+
+            # 4. Live dry-run (commit=False) routes on canvas, checks DRC Delta, and rolls back cleanly!
+            dry_p = await server.easyeda_preview_change(binding_id=bp, operation=ChangeOperation(
+                action="route_pcb_net", net="MCP_TEST", commit=False, verify_mode="refuse",
+            ))
+            dry_req = {k: dry_p[k] for k in ("preview_id", "target_digest", "base_revision")}
+            dry_res = await server.easyeda_apply_change(binding_id=bp, **dry_req, confirm=True)
+            assert dry_res["ok"] is True and dry_res["dry_run"] is True and dry_res["rolled_back"] is True
+            assert dry_res["drc_delta"]["introduced_violations"] == []
+            open_after_dry = await server.easyeda_inspect_pcb_open_connections(binding_id=bp, include_drc_cross_check=False)
+            assert open_after_dry["open_connection_count"] == 1
+            print("LIVE_ROUTE dry_run_rollback_verified=true")
+
+            # 5. Committed 2-layer route_pcb_net (with hard avoid on top forcing a real Bottom-layer via detour!)
+            route_p = await server.easyeda_preview_change(binding_id=bp, operation=ChangeOperation(
+                action="route_pcb_net",
+                net="MCP_TEST",
+                advice={
+                    "allowed_layers": ["top", "bottom"],
+                    "avoid_regions": [{
+                        "min_x_mm": 28.0, "max_x_mm": 30.0,
+                        "min_y_mm": 5.0, "max_y_mm": 46.0,
+                        "layer": "top", "mode": "hard",
+                    }],
+                    "work_budget": 25000,
+                },
+                verify_mode="refuse",
+                commit=True,
+            ))
+            assert route_p["expected_difference"]["planned_via_count"] >= 2
+            route_req = {k: route_p[k] for k in ("preview_id", "target_digest", "base_revision")}
+            route_app = await server.easyeda_apply_change(binding_id=bp, **route_req, confirm=True)
+            assert route_app.get("execution_status") == "executed", route_app
+            assert route_app["result"]["introducedViolations"] == []
+            assert len(route_app["result"]["resolvedViolations"]) == 2
+            route_saved = await server.easyeda_save_and_verify(binding_id=bp, **route_req, confirm=True)
+            assert route_saved.get("persistence_status") == "verified", route_saved
+            assert route_saved["routing_state_id"] == "rt-0001"
+            assert route_saved["routed_pcb_net"]["created_via_count"] >= 2
+
+            open_after_route = await server.easyeda_inspect_pcb_open_connections(binding_id=bp, include_drc_cross_check=True)
+            assert open_after_route["open_connection_count"] == 0
+            drc_after_route = await server.easyeda_check_design(binding_id=bp)
+            assert drc_after_route["complete"] is True
+            # Only the intentional isolated PRE_GUARD_NET track may appear; zero MCP_TEST or clearance findings!
+            assert all(v.get("obj1") == pre_line_id for v in drc_after_route["findings"]), drc_after_route["findings"]
+            print("LIVE_ROUTE two_layer_via_route_0_drc_verified=true")
+
+            # 6. Controlled headless copper pour (pour_pcb_copper) on Top Layer for MCP_TEST -> rt-0002
+            pour_p = await server.easyeda_preview_change(binding_id=bp, operation=ChangeOperation(
+                action="pour_pcb_copper", net="MCP_TEST", layer="top", inset_mm=0.5,
+                fill_method="solid", preserve_silos=False, verify_mode="refuse", commit=True,
+            ))
+            pour_req = {k: pour_p[k] for k in ("preview_id", "target_digest", "base_revision")}
+            pour_app = await server.easyeda_apply_change(binding_id=bp, **pour_req, confirm=True)
+            assert pour_app.get("execution_status") == "executed", pour_app
+            pour_saved = await server.easyeda_save_and_verify(binding_id=bp, **pour_req, confirm=True)
+            assert pour_saved.get("persistence_status") == "verified", pour_saved
+            assert pour_saved["routing_state_id"] == "rt-0002"
+            assert pour_saved["poured_pcb_copper"]["rebuilt_fill_count"] >= 1
+            drc_after_pour = await server.easyeda_check_design(binding_id=bp)
+            assert drc_after_pour["complete"] is True
+            assert all(v.get("obj1") == pre_line_id for v in drc_after_pour["findings"]), drc_after_pour["findings"]
+            print("LIVE_ROUTE pour_pcb_copper_rebuild_0_drc_verified=true")
+
+            # 7. Ironclad protection: refuse ripping pre-existing copper!
+            rip_pre = await server.easyeda_preview_change(binding_id=bp, operation=ChangeOperation(
+                action="rip_pcb_net", net="PRE_GUARD_NET",
+            ))
+            assert rip_pre["ok"] is False and rip_pre["error"]["code"] == "UNSUPPORTED_CAPABILITY"
+
+            # 8. Rip session copper on MCP_TEST -> rt-0003 (pre-existing track untouched, ratline returns!)
+            rip_p = await server.easyeda_preview_change(binding_id=bp, operation=ChangeOperation(
+                action="rip_pcb_net", net="MCP_TEST", include_pours=True,
+            ))
+            assert pre_line_id not in rip_p["expected_difference"]["delete_line_ids"]
+            rip_req = {k: rip_p[k] for k in ("preview_id", "target_digest", "base_revision")}
+            await server.easyeda_apply_change(binding_id=bp, **rip_req, confirm=True)
+            rip_saved = await server.easyeda_save_and_verify(binding_id=bp, **rip_req, confirm=True)
+            assert rip_saved.get("persistence_status") == "verified", rip_saved
+            assert rip_saved["routing_state_id"] == "rt-0003"
+            open_after_rip = await server.easyeda_inspect_pcb_open_connections(binding_id=bp, include_drc_cross_check=False)
+            assert open_after_rip["open_connection_count"] == 1
+
+            # 9. Rollback from rt-0003 back to rt-0001 (restores routed 2-layer track+vias without pour) -> rt-0004
+            rb_p = await server.easyeda_preview_change(binding_id=bp, operation=ChangeOperation(
+                action="rollback_routing_state", state_id="rt-0001",
+            ))
+            rb_req = {k: rb_p[k] for k in ("preview_id", "target_digest", "base_revision")}
+            await server.easyeda_apply_change(binding_id=bp, **rb_req, confirm=True)
+            rb_saved = await server.easyeda_save_and_verify(binding_id=bp, **rb_req, confirm=True)
+            assert rb_saved.get("persistence_status") == "verified", rb_saved
+            assert rb_saved["routing_state_id"] == "rt-0004"
+            assert (await server.easyeda_inspect_pcb_open_connections(binding_id=bp, include_drc_cross_check=False))["open_connection_count"] == 0
+            drc_after_rb = await server.easyeda_check_design(binding_id=bp)
+            assert drc_after_rb["complete"] is True
+            assert all(v.get("obj1") == pre_line_id for v in drc_after_rb["findings"]), drc_after_rb["findings"]
+            hist_final = await server.easyeda_get_pcb_routing_history(binding_id=bp)
+            assert [st["state_id"] for st in hist_final["states"]] == ["rt-0000", "rt-0001", "rt-0002", "rt-0003", "rt-0004"]
+            print("LIVE_ROUTE rip_rollback_preexisting_protection_verified=true")
+        finally:
+            await s.native.close()
+
+        # 10. Full editor-session close & reopen verification
+        cli("session", "close", "--session", sid, "--destroy", "true")
+        owned.discard(sid)
+        sid2 = open_project(project)
+        focus(sid2, PCB)
+        s2 = Sessions(config)
+        monkeypatch.setattr(server, "sessions", s2)
+        try:
+            await server.easyeda_list_sessions(transport="native")
+            bp2 = (await server.easyeda_bind_target(session_id=sid2, document_id=PCB))["binding_id"]
+            open_reopen = await server.easyeda_inspect_pcb_open_connections(binding_id=bp2, include_drc_cross_check=True)
+            assert open_reopen["open_connection_count"] == 0
+            drc_reopen = await server.easyeda_check_design(binding_id=bp2)
+            assert drc_reopen["complete"] is True
+            assert all(v.get("obj1") == pre_line_id for v in drc_reopen["findings"]), drc_reopen["findings"]
+            doc_reopen = await server.easyeda_inspect_document(binding_id=bp2)
+            assert doc_reopen["copper_summary"]["track_line_count"] >= 4  # 1 pre-existing + >=3 routed segments
+            assert doc_reopen["copper_summary"]["via_count"] >= 2
+            assert doc_reopen["copper_summary"]["pour_count"] == 0
+            print("LIVE_ROUTE full_session_close_reopen_verified=true")
+        finally:
+            await s2.native.close()
+        cli("session", "close", "--session", sid2, "--destroy", "true")
+        owned.discard(sid2)
+
+    async def scenario_outer_stdio_full_chain(root, project, art_root):
+        """Full SCH -> Sync PCB -> Move -> Route -> Pour -> 0-DRC -> Fabrication Package over real outer stdio MCP."""
+        sid = open_project(project)
+        focus(sid, PAGE)
+        env = dict(os.environ)
+        env.update(
+            EASYEDA_MCP_WORKSPACE=str(root),
+            EASYEDA_MCP_ARTIFACT_ROOT=str(art_root),
+            EASYEDA_MCP_MODE="controlled_write",
+            EASYEDA_MCP_TRANSPORT="native",
+            EASYEDA_MCP_NATIVE_MCP="1",
+            PYTHONUTF8="1",
+        )
+        env.pop("EASYEDA_MCP_CACHE", None)
+        params = StdioServerParameters(
+            command=sys.executable, args=["-m", "easyeda_agent_mcp"],
+            cwd=str(Path(__file__).resolve().parents[1]), env=env,
+        )
+        async with stdio_client(params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as client:
+                await client.initialize()
+                tools = await client.list_tools()
+                assert len(tools.tools) == 23
+
+                async def call(tool_name, **kwargs):
+                    raw = await client.call_tool(tool_name, kwargs)
+                    assert not raw.is_error, raw
+                    val = raw.structured_content or json.loads(raw.content[0].text)
+                    if set(val) == {"result"} and isinstance(val["result"], dict):
+                        val = val["result"]
+                    return val
+
+                async def do_write(binding_id, op):
+                    p = await call("easyeda_preview_change", binding_id=binding_id, operation=op)
+                    assert "preview_id" in p, p
+                    req = {k: p[k] for k in ("preview_id", "target_digest", "base_revision")}
+                    app = await call("easyeda_apply_change", binding_id=binding_id, **req, confirm=True)
+                    assert app.get("execution_status") == "executed", app
+                    sv = await call("easyeda_save_and_verify", binding_id=binding_id, **req, confirm=True)
+                    assert sv.get("persistence_status") == "verified", sv
+                    return sv
+
+                await call("easyeda_list_sessions", transport="native")
+                bs = (await call("easyeda_bind_target", session_id=sid, document_id=PAGE))["binding_id"]
+                bp = (await call("easyeda_bind_target", session_id=sid, document_id=PCB))["binding_id"]
+
+                # 1. Schematic read authoritative netlist
+                nets = await call("easyeda_query_schematic_nets", binding_id=bs)
+                assert nets["authoritative"] is True
+
+                # 2. Switch to PCB and sync schematic -> PCB
+                focus(sid, PCB)
+                await do_write(bp, {"action": "sync_schematic_to_pcb"})
+
+                # Draw board outline so move/route/pour/fabrication all share a clean 50.8x40.64 mm outline
+                cli("invoke", "--session", sid, "--code", """
+                    const poly = eda.pcb_MathPolygon.createPolygon([200, 200, 'L', 2200, 200, 2200, 1800, 200, 1800, 200, 200]);
+                    await eda.pcb_PrimitivePolyline.create('', 11, poly, 10, false);
+                    const proj = await eda.dmt_Project.getCurrentProjectInfo();
+                    await eda.pcb_Document.save();
+                    await eda.sch_SourceDocument.waitForPersistReady({projectId: proj.uuid, timeoutMs: 15000});
+                    return true;
+                """)
+
+                # 3. Move R1, R2, R3 inside board outline using controlled move_pcb_component
+                pcb_doc = await call("easyeda_inspect_document", binding_id=bp)
+                by_des = {e["designator"]: e["primitiveId"] for e in pcb_doc["entities"]}
+                await do_write(bp, {"action": "move_pcb_component", "component_id": by_des["R1"], "x": 25.4, "y": 25.4, "unit": "mm", "rotation": 0, "layer": "top"})
+                await do_write(bp, {"action": "move_pcb_component", "component_id": by_des["R2"], "x": 33.02, "y": 25.4, "unit": "mm", "rotation": 90, "layer": "top"})
+                await do_write(bp, {"action": "move_pcb_component", "component_id": by_des["R3"], "x": 40.64, "y": 25.4, "unit": "mm", "rotation": 180, "layer": "bottom"})
+
+                # 4. Route MCP_TEST + Pour MCP_TEST on Top Layer over outer stdio MCP
+                open_before = await call("easyeda_inspect_pcb_open_connections", binding_id=bp, include_drc_cross_check=True)
+                assert open_before["open_connection_count"] == 1
+                sv_route = await do_write(bp, {"action": "route_pcb_net", "net": "MCP_TEST", "verify_mode": "refuse", "commit": True})
+                assert sv_route["routing_state_id"] == "rt-0001"
+                sv_pour = await do_write(bp, {"action": "pour_pcb_copper", "net": "MCP_TEST", "layer": "top", "inset_mm": 0.5, "verify_mode": "refuse", "commit": True})
+                assert sv_pour["routing_state_id"] == "rt-0002"
+
+                # 5. Verify 0-DRC + 0 open connections + verified fabrication package!
+                drc_clean = await call("easyeda_check_design", binding_id=bp)
+                assert drc_clean["status"] == "passed" and drc_clean["complete"] is True
+                fab = await call("easyeda_build_fabrication_package", binding_id=bp, package_name="e2e_routed_fab")
+                assert fab.get("status") == "verified", fab
+                assert fab["fabrication_ready"] is True
+                mf = json.loads(Path(fab["manifest_path"]).read_text(encoding="utf-8"))
+                assert mf["validation"]["overall_passed"] is True
+                assert hashlib.sha256(Path(fab["manifest_path"]).read_bytes()).hexdigest() == fab["manifest_sha256"]
+                print("LIVE_ROUTE_STDIO full_chain_sch_sync_move_route_pour_0drc_fab_verified=true")
+
+        cli("session", "close", "--session", sid, "--destroy", "true")
+        owned.discard(sid)
+
+    with tempfile.TemporaryDirectory(prefix="easyeda-mcp-live-test-") as directory:
+        root = Path(directory)
+        proj1 = root / "route_direct.eprj3"
+        proj2 = root / "route_stdio_e2e.eprj3"
+        art_root = root / "artifacts"
+        art_root.mkdir()
+        shutil.copytree(FIXTURE, proj1)
+        shutil.copytree(FIXTURE, proj2)
+        try:
+            asyncio.run(scenario_direct(root, proj1))
+            asyncio.run(scenario_outer_stdio_full_chain(root, proj2, art_root))
+        finally:
+            for item in cli("session", "list"):
+                if item.get("origin") == "cli" and item.get("path") in {str(proj1), str(proj2)} and item.get("status") == "alive":
+                    owned.add(item["sessionId"])
+            for sid in list(owned):
+                cli("session", "close", "--session", sid, "--destroy", "true")
+                owned.remove(sid)
+    assert not root.exists() and not owned
+    print("LIVE_ROUTE owned_sessions_destroyed=true temporary_projects_removed=true")

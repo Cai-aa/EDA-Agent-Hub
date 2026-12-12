@@ -24,8 +24,8 @@ class Operation:
 OPERATIONS = {name: Operation(name, Effect.READ) for name in (
     "detect_environment", "get_capabilities", "list_sessions", "list_documents", "search_docs",
     "get_api_doc", "inspect_project", "inspect_document", "inspect_pins",
-    "inspect_pcb_pad_neighborhood", "search_library",
-    "inspect_library_device", "check_design", "review_design", "compare_designs")}
+    "inspect_pcb_pad_neighborhood", "inspect_pcb_open_connections", "get_pcb_routing_history",
+    "search_library", "inspect_library_device", "check_design", "review_design", "compare_designs")}
 OPERATIONS["bind_target"] = Operation("bind_target", Effect.BIND)
 OPERATIONS["preview_change"] = Operation("preview_change", Effect.READ)
 OPERATIONS["query_schematic_nets"] = Operation("query_schematic_nets", Effect.READ, "eda.sch_Netlist")

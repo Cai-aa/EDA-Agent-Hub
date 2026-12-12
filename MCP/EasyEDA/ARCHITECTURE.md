@@ -3,7 +3,8 @@
 ## Decisions and mode boundary
 
 1. Independent Python package; no imports, dependency or source changes in KiCad
-   or ADS. Optional pinned Node/Gateway and automated PCB copper routing remain V2.
+   or ADS. Optional pinned Node/Gateway and vendor black-box autorouting
+   (`submit_routing_job` / `pcb_Document.autoRouting`) remain unsupported.
 2. Default `EASYEDA_MCP_MODE=read_only`. Explicit `controlled_write` enables only
    registered V1 actions after a per-target capability check on a certified build.
    Policy baseline is fully probed V4.1.118+; only 4.1.128.eafc08c8 is measured here.
@@ -20,20 +21,21 @@
 ## Layers
 
 ```text
-strict MCP tools (21) / resources (2)
+strict MCP tools (23) / resources (2)
   -> settings + closed effect registry (read / bind / artifact_write / design_write) + exact target binding
   -> NativeCLI (passive-gated help/search/targeted docs)
-  -> ChildMCPTransport -> measured native128 fixed source templates (SCH + PCB + Fabrication Export)
+  -> ChildMCPTransport -> measured native128 fixed source templates (SCH + PCB Layout/Sync + Routing/Pour/Rollback + Fabrication Export)
   -> OfflineTransport -> bounded native/fixture records -> semantic index/diff
+  -> routing: deterministic bounded-budget 2-layer A* PCB router, open-connection diagnostics, pour planner, Stuck Report & immutable session history
   -> authoritative netlist / native SCH & PCB DRC / scoped Delta & parity review
-  -> ChangeManager: preview -> guarded apply -> persist + fresh full-atom verify
+  -> ChangeManager: preview -> guarded apply (with native DRC Delta refuse/rollback & commit=false dry-run) -> persist + fresh full-atom verify
   -> fabrication: 5-gate artifact_write -> safe unzip -> independent RS-274X/Excellon/BOM/CPL validation -> SHA-256 manifest + atomic publish
 ```
 
 | Module | Responsibility |
 |---|---|
 | settings/environment | explicit workspace/mode/opt-in; passive executable/version/hash discovery |
-| security/models/operations | path and size bounds, strict schemas, typed effects/errors |
+| security/models/operations | path and size bounds, strict schemas, typed effects/errors (including structured `stuck_report`) |
 | session | enumerated identity, opaque binding, exact transport/epoch and observed local path |
 | transports/native_cli | fixed diagnostic argv, no shell, bounded subprocess output/deadline |
 | transports/child_mcp | bounded JSON-RPC, exact native identity/schema, no generic agent forwarding |
@@ -41,8 +43,9 @@ strict MCP tools (21) / resources (2)
 | eprj3/records,schema,index | header/object + legacy fixture parsing, scopes, opaque provenance, units |
 | project/diff | complete file hash manifests, ordinary drift detection, scoped semantic comparison |
 | library/schematic/pcb | domain authority rules; live PCB views, spatial pad neighborhood window, DRC normalization & schematic-PCB parity |
+| routing | independent Python deterministic 2-layer grid A* PCB router (`work_budget`), unrouted open-connection + DRC cross-check diagnostics, copper pour polygon planner, structured `stuck_report` attribution, and immutable `RoutingHistory` with pre-existing copper protection |
 | review | requested pin checks + native SCH/PCB check completeness + optional baseline Delta |
-| persistence | immutable plans, single-writer/fence state, target and full-atom persistence verification |
+| persistence | immutable plans, single-writer/fence state, DRC Delta refuse/rollback, target and full-atom persistence verification |
 | fabrication | 5-gate `artifact_write` fabrication export, Zip-Slip/Zip-Bomb safe unzip, independent Gerber/Excellon/BOM/CPL validators, SHA-256 `manifest.json`, and atomic publish |
 
 ## Native wire calibration
@@ -188,10 +191,28 @@ Enabled actions:
   schematic-vs-PCB component/pad parity diff, preserves existing matched component poses
   and copper/outline primitives, and verifies full post-sync parity plus fresh `.epcb2`
   `COMPONENT`/`ATTR`/`PAD_NET` atoms and imported library scopes)
+- `route_pcb_net` (independent Python deterministic 2-layer orthogonal/45° A* planner
+  with bounded `work_budget`, closed board-outline margin guard, via-in-pad guard,
+  foreign pad/track/arc/via clearance, strong-typed `advice`, and structured
+  `stuck_report` on planning failure or DRC refusal; creates vias BEFORE lines on
+  4.1.128 so JLCEDA binds connectivity immediately; defaults to `verify_mode="refuse"`
+  which runs native `eda.pcb_Drc.checkDetailed` baseline Delta and immediately rolls
+  back created copper if >=1 new violation appears; also supports `commit=false` live
+  dry-run rollback)
+- `pour_pcb_copper` (headless `eda.pcb_PrimitivePour.create` +
+  `eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer` on Top/Bottom layers using
+  inward-inset closed board outline or explicit `polygon_mm`, with `verify_mode="refuse"`
+  native DRC Delta auto-rollback, `commit=false` dry-run, and `.epcb2` `POUR`/`POURED`
+  disk verification)
+- `rip_pcb_net` & `rollback_routing_state` (append-only immutable session `RoutingHistory`
+  tracking exact session-created `line`/`via`/`pour` primitive IDs and geometry specs;
+  supports ripping session copper by net or rolling back/branching to any prior
+  `state_id`; **ironclad pre-existing copper protection** forbids deleting or mutating
+  any pre-existing or locked board copper)
 
 Schematic actions require a direct single-part native up-axis schematic storage profile,
 and PCB actions require direct native `.epcb2` `COMPONENT`/`ATTR`/`PAD_NET` storage;
-all six actions require local canonical folder-path SHA-256 matching the measured project
+all ten actions require local canonical folder-path SHA-256 matching the measured project
 identity, not manifest.uuid or an unverified session path alias.
 Source properties are whole-table writes, so the preview explicitly includes
 inherited values materialized on the same component. Disk verification allows
@@ -205,9 +226,10 @@ not engineering edits. Fresh Source/netlist must equal the expected complete
 component and connectivity state, including non-target components and pins.
 
 Connected movement (schematic pins on nets or PCB components with attached copper),
-locked PCB movement, cross-page wiring, multi-part placement/wiring, complex obstacle
-autorouting, PCB copper routing/pour, and native panel reads/writes remain unsupported.
-General standalone save, reload and routing effects remain closed; they cannot bypass the manager.
+locked PCB movement, cross-page wiring, multi-part placement/wiring, vendor black-box
+autorouting (`submit_routing_job` / `pcb_Document.autoRouting`), inner-layer/4+-layer
+routing, and native panel reads/writes remain unsupported.
+General standalone save, reload and solve effects remain closed; they cannot bypass the manager.
 
 Both persistence chains matter: for schematic edits, `sch_Document.save()` + Source
 `waitForPersistReady` + `getPersistState` establish local disk quiescence while

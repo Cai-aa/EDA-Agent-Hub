@@ -24,6 +24,15 @@ A local folder project must be inside the configured workspace.
        refuses locked components, connected copper, and points outside closed board outline)
      - `sync_schematic_to_pcb` (headless `pcb_Document.importChanges(schematicUuid, true)`;
        requires a fresh disk-hash-verified `easyeda_query_schematic_nets` read first)
+     - `route_pcb_net` (deterministic bounded-budget 2-layer A* router with optional
+       `from_pad`/`to_pad`, strong-typed `advice`, `verify_mode="refuse"` DRC Delta
+       auto-rollback, `commit=false` dry-run, and structured `stuck_report`)
+     - `pour_pcb_copper` (headless `pcb_PrimitivePour.create` + `rebuildCopperRegionsByLayer`
+       on Top/Bottom layer inside inset board outline or `polygon_mm`, with DRC Delta
+       refuse/rollback and `commit=false` dry-run)
+     - `rip_pcb_net` & `rollback_routing_state` (rip session-created copper by net or
+       roll back to any immutable `state_id` in `RoutingHistory`; strictly refuses
+       deleting or modifying pre-existing/locked copper)
    Preserve returned preview_id, target_digest, base_revision, operations_hash,
    epoch, expiry and expected differences (including inherited-property
    materialization, expected placed pins/library import categories, or planned
@@ -45,7 +54,8 @@ A local folder project must be inside the configured workspace.
 
 Connected movement (schematic or PCB with attached copper), locked PCB movement,
 cross-page wiring, multi-part placement/wiring, merging conflicting existing nets,
-connecting to anonymous `$...` auto-nets, and PCB copper routing/pour remain
+connecting to anonymous `$...` auto-nets, vendor black-box autorouting
+(`submit_routing_job`), and inner-layer/4+-layer routing remain
 UNSUPPORTED_CAPABILITY. Never use raw JS/GUI/shell or another transport as fallback.
 
 Timeout/disconnection means OUTCOME_UNKNOWN, no automatic retry and a document

@@ -24,6 +24,8 @@ from .operations import guard
 from .pcb import (board_outline_summary, compare_schematic_pcb_parity, extract_outline_geometry,
                   parse_schematic_netlist_components, point_in_closed_polygons)
 from .project import manifest, project_path
+from .routing import (PcbPadRef, RoutingAdvice, RoutingHistory, build_drc_stuck_report,
+                      plan_pcb_pour, plan_pcb_route)
 from .eprj3.records import read_records, _pairs, check_depth
 from .transports.native128 import (digest, format_decimal, mil_to_mm_decimal, mm_to_mil_decimal,
                                    normalize_netlist, normalize_pcb_angle, normalize_pcb_layer,
@@ -41,6 +43,11 @@ ALLOWED_ACTION_FIELDS = {
     "connect_pins": {"action", "from_pin", "to_pin", "net", "strategy", "waypoints"},
     "move_pcb_component": {"action", "component_id", "x", "y", "unit", "rotation", "layer"},
     "sync_schematic_to_pcb": {"action"},
+    "route_pcb_net": {"action", "net", "from_pad", "to_pad", "advice", "verify_mode", "commit"},
+    "pour_pcb_copper": {"action", "net", "layer", "inset_mm", "polygon_mm", "fill_method",
+                        "preserve_silos", "pour_name", "pour_priority", "line_width_mm", "verify_mode", "commit"},
+    "rip_pcb_net": {"action", "net", "include_pours"},
+    "rollback_routing_state": {"action", "state_id"},
 }
 
 
@@ -53,7 +60,8 @@ class PinRef(StrictModel):
 
 class ChangeOperation(StrictModel):
     action: Literal["set_component_properties", "move_component", "place_component",
-                    "connect_pins", "move_pcb_component", "sync_schematic_to_pcb"]
+                    "connect_pins", "move_pcb_component", "sync_schematic_to_pcb",
+                    "route_pcb_net", "pour_pcb_copper", "rip_pcb_net", "rollback_routing_state"]
     component_id: str | None = Field(default=None, min_length=1, max_length=512)
     properties: dict[str, str] | None = None
     x: float | None = Field(default=None, strict=True)
@@ -70,6 +78,20 @@ class ChangeOperation(StrictModel):
     net: str | None = Field(default=None, min_length=1, max_length=128)
     strategy: Literal["auto", "wire", "net_label"] | None = None
     waypoints: list[tuple[float, float]] | None = None
+    from_pad: PcbPadRef | None = None
+    to_pad: PcbPadRef | None = None
+    advice: RoutingAdvice | None = None
+    verify_mode: Literal["refuse", "report"] | None = None
+    commit: StrictBool | None = None
+    inset_mm: float | None = Field(default=None, strict=True)
+    polygon_mm: list[tuple[float, float]] | None = None
+    fill_method: Literal["solid", "45grid", "90grid"] | None = None
+    preserve_silos: StrictBool | None = None
+    pour_name: str | None = Field(default=None, min_length=1, max_length=64)
+    pour_priority: int | None = Field(default=None, strict=True)
+    line_width_mm: float | None = Field(default=None, strict=True)
+    include_pours: StrictBool | None = None
+    state_id: str | None = Field(default=None, min_length=1, max_length=64)
 
     @field_validator("rotation", mode="before")
     @classmethod
@@ -79,6 +101,44 @@ class ChangeOperation(StrictModel):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError("Rotation must be a finite number in degrees")
         return value
+
+    @field_validator("inset_mm", "line_width_mm", mode="before")
+    @classmethod
+    def strict_positive_mm(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError("Millimeter dimension must be a finite positive number")
+        return float(value)
+
+    @field_validator("pour_priority", mode="before")
+    @classmethod
+    def strict_pour_priority(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= 100):
+            raise ValueError("pour_priority must be an integer in [0, 100]")
+        return value
+
+    @field_validator("polygon_mm", mode="before")
+    @classmethod
+    def strict_polygon_mm(cls, value):
+        if value is None:
+            return None
+        if not isinstance(value, list) or not (3 <= len(value) <= 128):
+            raise ValueError("polygon_mm must contain between 3 and 128 [x_mm, y_mm] vertices")
+        checked = []
+        for item in value:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError("Each polygon_mm vertex must be a [x_mm, y_mm] pair")
+            px, py = item
+            if (isinstance(px, bool) or isinstance(py, bool)
+                    or not isinstance(px, (int, float)) or not isinstance(py, (int, float))
+                    or not math.isfinite(px) or not math.isfinite(py)
+                    or abs(px) > 10_000 or abs(py) > 10_000):
+                raise ValueError("polygon_mm coordinates must be bounded finite numbers")
+            checked.append((float(px), float(py)))
+        return checked
 
     @field_validator("layer", mode="before")
     @classmethod
@@ -358,6 +418,19 @@ def _pcb_approx_equal(a, b, tol: float = 1e-3) -> bool:
     return a == b
 
 
+def _canonical_pcb_components_without_connected(components: list[dict] | None) -> list[dict]:
+    """Compare PCB component & pad identity/pose/net strictly while ignoring dynamic connectedPrimitives."""
+    out = []
+    for comp in components or []:
+        c = {k: v for k, v in comp.items() if k != "pins"}
+        des = c.get("designator") or ""
+        if des and c.get("uniqueId") == f"UNIQUE{des}":
+            c["uniqueId"] = ""
+        c["pins"] = [{k: v for k, v in p.items() if k != "connectedPrimitives"} for p in (comp.get("pins") or [])]
+        out.append(c)
+    return out
+
+
 def _verify_pcb_snapshot(before_raw: dict, after_raw: dict, plan: Plan) -> dict:
     op = plan.operation
     action = op["action"]
@@ -430,6 +503,153 @@ def _verify_pcb_snapshot(before_raw: dict, after_raw: dict, plan: Plan) -> dict:
             "preserved_existing_component_count": len(plan.meta.get("preserved_components") or {}),
         }}
 
+    if action == "route_pcb_net":
+        applied = plan.applied_result or {}
+        created_lines = applied.get("createdLines") or []
+        created_vias = applied.get("createdVias") or []
+        if not _pcb_approx_equal(
+            _canonical_pcb_components_without_connected(after_raw.get("components")),
+            _canonical_pcb_components_without_connected(before_raw.get("components")),
+        ):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned PCB component/pad change detected during route_pcb_net")
+        for field_name in ("freePads", "arcs", "outlines", "pours"):
+            if not _pcb_approx_equal(after_raw.get(field_name), before_raw.get(field_name)):
+                raise EdaError("PERSISTENCE_UNVERIFIED", f"Unplanned PCB {field_name} change detected during route_pcb_net")
+        before_lines = {l["primitiveId"]: l for l in before_raw.get("lines") or []}
+        after_lines = {l["primitiveId"]: l for l in after_raw.get("lines") or []}
+        before_vias = {v["primitiveId"]: v for v in before_raw.get("vias") or []}
+        after_vias = {v["primitiveId"]: v for v in after_raw.get("vias") or []}
+        created_line_ids = {l["primitiveId"] for l in created_lines}
+        created_via_ids = {v["primitiveId"] for v in created_vias}
+        if set(after_lines) != set(before_lines) | created_line_ids:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh PCB line inventory does not match routed segments")
+        if set(after_vias) != set(before_vias) | created_via_ids:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh PCB via inventory does not match routed vias")
+        for pid, old_ln in before_lines.items():
+            if not _pcb_approx_equal(after_lines[pid], old_ln):
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Pre-existing PCB track modified unexpectedly during route_pcb_net")
+        for pid, old_v in before_vias.items():
+            if not _pcb_approx_equal(after_vias[pid], old_v):
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Pre-existing PCB via modified unexpectedly during route_pcb_net")
+        for exp in created_lines:
+            act = after_lines[exp["primitiveId"]]
+            if (act.get("net") != plan.meta["net"] or int(act.get("layer", 0)) != int(exp["layer"])
+                    or not math.isclose(float(act["startX"]), float(exp["startX"]), abs_tol=0.1)
+                    or not math.isclose(float(act["startY"]), float(exp["startY"]), abs_tol=0.1)
+                    or not math.isclose(float(act["endX"]), float(exp["endX"]), abs_tol=0.1)
+                    or not math.isclose(float(act["endY"]), float(exp["endY"]), abs_tol=0.1)):
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh routed PCB track geometry/net does not match applied route")
+        for exp in created_vias:
+            act = after_vias[exp["primitiveId"]]
+            if (act.get("net") != plan.meta["net"]
+                    or not math.isclose(float(act["x"]), float(exp["x"]), abs_tol=0.1)
+                    or not math.isclose(float(act["y"]), float(exp["y"]), abs_tol=0.1)):
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh routed PCB via geometry/net does not match applied route")
+        return {"routed_pcb_net": {
+            "net": plan.meta["net"],
+            "created_line_count": len(created_lines),
+            "created_via_count": len(created_vias),
+            "created_line_ids": sorted(created_line_ids),
+            "created_via_ids": sorted(created_via_ids),
+            "drc_delta": {
+                "drc_before": applied.get("drcBefore"),
+                "drc_after": applied.get("drcAfter"),
+                "introduced_count": len(applied.get("introducedViolations") or []),
+                "resolved_count": len(applied.get("resolvedViolations") or []),
+            },
+        }}
+
+    if action == "pour_pcb_copper":
+        applied = plan.applied_result or {}
+        pour_info = applied.get("pour") or {}
+        pour_id = pour_info.get("primitiveId")
+        if not pour_id:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Missing applied copper pour primitiveId")
+        if not _pcb_approx_equal(
+            _canonical_pcb_components_without_connected(after_raw.get("components")),
+            _canonical_pcb_components_without_connected(before_raw.get("components")),
+        ):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned PCB component/pad change detected during pour_pcb_copper")
+        for field_name in ("freePads", "lines", "arcs", "vias", "outlines"):
+            if not _pcb_approx_equal(after_raw.get(field_name), before_raw.get(field_name)):
+                raise EdaError("PERSISTENCE_UNVERIFIED", f"Unplanned PCB {field_name} change detected during pour_pcb_copper")
+        before_pours = {p["primitiveId"]: p for p in before_raw.get("pours") or []}
+        after_pours = {p["primitiveId"]: p for p in after_raw.get("pours") or []}
+        if set(after_pours) != set(before_pours) | {pour_id}:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh PCB pour inventory does not match single created pour")
+        for pid, old_p in before_pours.items():
+            if not _pcb_approx_equal(after_pours[pid], old_p):
+                raise EdaError("PERSISTENCE_UNVERIFIED", "Pre-existing PCB pour modified unexpectedly during pour_pcb_copper")
+        act_pour = after_pours[pour_id]
+        if act_pour.get("net") != plan.meta["net"] or int(act_pour.get("layer", 0)) != int(plan.meta["layer"]):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh PCB pour net/layer does not match plan")
+        matched_poured = [p for p in after_raw.get("poured") or [] if p.get("pourPrimitiveId") == pour_id]
+        fill_count = sum(int(p.get("fillCount") or 0) for p in matched_poured)
+        return {"poured_pcb_copper": {
+            "net": plan.meta["net"],
+            "layer": plan.meta["layer"],
+            "pour_id": pour_id,
+            "pour_name": act_pour.get("pourName"),
+            "fill_method": act_pour.get("pourFillMethod"),
+            "rebuilt_fill_count": fill_count,
+            "drc_delta": {
+                "drc_before": applied.get("drcBefore"),
+                "drc_after": applied.get("drcAfter"),
+                "introduced_count": len(applied.get("introducedViolations") or []),
+                "resolved_count": len(applied.get("resolvedViolations") or []),
+            },
+        }}
+
+    if action in {"rip_pcb_net", "rollback_routing_state"}:
+        applied = plan.applied_result or {}
+        del_lines = set(plan.meta.get("delete_line_ids") or [])
+        del_vias = set(plan.meta.get("delete_via_ids") or [])
+        del_pours = set(plan.meta.get("delete_pour_ids") or [])
+        res_lines = {l["primitiveId"]: l for l in applied.get("restoredLines") or []}
+        res_vias = {v["primitiveId"]: v for v in applied.get("restoredVias") or []}
+        res_pours = {p["primitiveId"]: p for p in applied.get("restoredPours") or []}
+        if not _pcb_approx_equal(
+            _canonical_pcb_components_without_connected(after_raw.get("components")),
+            _canonical_pcb_components_without_connected(before_raw.get("components")),
+        ):
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Unplanned PCB component/pad change detected during {action}")
+        for field_name in ("freePads", "arcs", "outlines"):
+            if not _pcb_approx_equal(after_raw.get(field_name), before_raw.get(field_name)):
+                raise EdaError("PERSISTENCE_UNVERIFIED", f"Unplanned PCB {field_name} change detected during {action}")
+        before_lines = {l["primitiveId"]: l for l in before_raw.get("lines") or []}
+        after_lines = {l["primitiveId"]: l for l in after_raw.get("lines") or []}
+        before_vias = {v["primitiveId"]: v for v in before_raw.get("vias") or []}
+        after_vias = {v["primitiveId"]: v for v in after_raw.get("vias") or []}
+        before_pours = {p["primitiveId"]: p for p in before_raw.get("pours") or []}
+        after_pours = {p["primitiveId"]: p for p in after_raw.get("pours") or []}
+        if set(after_lines) != (set(before_lines) - del_lines) | set(res_lines):
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Fresh PCB lines do not match planned {action}")
+        if set(after_vias) != (set(before_vias) - del_vias) | set(res_vias):
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Fresh PCB vias do not match planned {action}")
+        if set(after_pours) != (set(before_pours) - del_pours) | set(res_pours):
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Fresh PCB pours do not match planned {action}")
+        for pid in set(before_lines) - del_lines:
+            if not _pcb_approx_equal(after_lines[pid], before_lines[pid]):
+                raise EdaError("PERSISTENCE_UNVERIFIED", f"Protected PCB track {pid} changed unexpectedly during {action}")
+        for pid in set(before_vias) - del_vias:
+            if not _pcb_approx_equal(after_vias[pid], before_vias[pid]):
+                raise EdaError("PERSISTENCE_UNVERIFIED", f"Protected PCB via {pid} changed unexpectedly during {action}")
+        for pid in set(before_pours) - del_pours:
+            if not _pcb_approx_equal(after_pours[pid], before_pours[pid]):
+                raise EdaError("PERSISTENCE_UNVERIFIED", f"Protected PCB pour {pid} changed unexpectedly during {action}")
+        # Ensure deleted pours no longer have active poured fills in live canvas
+        if any(p.get("pourPrimitiveId") in del_pours for p in after_raw.get("poured") or []):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Deleted pour still has active poured fill on live PCB")
+        key_name = "ripped_pcb_net" if action == "rip_pcb_net" else "rolled_back_routing_state"
+        return {key_name: {
+            "deleted_line_ids": sorted(del_lines),
+            "deleted_via_ids": sorted(del_vias),
+            "deleted_pour_ids": sorted(del_pours),
+            "restored_line_ids": sorted(res_lines),
+            "restored_via_ids": sorted(res_vias),
+            "restored_pour_ids": sorted(res_pours),
+        }}
+
     raise EdaError("UNSUPPORTED_CAPABILITY", "Unrecognized PCB action during snapshot verification")
 
 
@@ -437,7 +657,8 @@ def _verify_snapshot(before_raw: dict, after_raw: dict, plan: Plan) -> dict:
     op = plan.operation
     action = op["action"]
     target = plan.preview.target
-    if action in {"move_pcb_component", "sync_schematic_to_pcb"}:
+    if action in {"move_pcb_component", "sync_schematic_to_pcb", "route_pcb_net",
+                  "pour_pcb_copper", "rip_pcb_net", "rollback_routing_state"}:
         return _verify_pcb_snapshot(before_raw, after_raw, plan)
     if action in {"set_component_properties", "move_component"}:
         if _stable_snapshot(after_raw) != _expected_snapshot(before_raw, op):
@@ -917,6 +1138,139 @@ def _verify_disk_pcb_sync(before: dict, after: dict, plan: Plan) -> list[str]:
     return sorted(imported_scopes)
 
 
+def _verify_disk_pcb_route(before: dict, after: dict, plan: Plan) -> list[str]:
+    target = plan.preview.target
+    tfile = _target_file(before, target)
+    applied = plan.applied_result or {}
+    created_lines = {l["primitiveId"]: l for l in applied.get("createdLines") or []}
+    created_vias = {v["primitiveId"]: v for v in applied.get("createdVias") or []}
+    for lid, exp in created_lines.items():
+        key = (tfile, target.document_id, "LINE", lid)
+        if key in before or key not in after or not isinstance(after[key], dict):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk does not contain newly routed PCB LINE atom")
+        val = after[key]
+        if (val.get("netName") != plan.meta["net"] or int(val.get("layerId", 0)) != int(exp["layer"])
+                or val.get("locked") is True):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk routed PCB LINE atom does not match applied route")
+    for vid, exp in created_vias.items():
+        key = (tfile, target.document_id, "VIA", vid)
+        if key in before or key not in after or not isinstance(after[key], dict):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk does not contain newly routed PCB VIA atom")
+        val = after[key]
+        if (val.get("netName") != plan.meta["net"] or val.get("locked") is True
+                or not math.isclose(float(val.get("centerX", math.nan)), float(exp["x"]), abs_tol=0.1)
+                or not math.isclose(float(val.get("centerY", math.nan)), float(exp["y"]), abs_tol=0.1)):
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk routed PCB VIA atom does not match applied route")
+    for key in before.keys() | after.keys():
+        old, new = before.get(key), after.get(key)
+        if old == new:
+            continue
+        file_name, scope, kind, entity_id = key
+        if file_name != tfile or scope != target.document_id:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned file or scope change detected during route_pcb_net")
+        if kind in {"DOCHEAD", "NET"}:
+            continue
+        if old is None and kind == "LINE" and entity_id in created_lines:
+            continue
+        if old is None and kind == "VIA" and entity_id in created_vias:
+            continue
+        raise EdaError("PERSISTENCE_UNVERIFIED", f"Unplanned saved PCB atom change ({kind}/{entity_id}) detected during route_pcb_net")
+    return []
+
+
+def _verify_disk_pcb_pour(before: dict, after: dict, plan: Plan) -> list[str]:
+    target = plan.preview.target
+    tfile = _target_file(before, target)
+    applied = plan.applied_result or {}
+    pour = applied.get("pour") or {}
+    pour_id = pour.get("primitiveId")
+    if not pour_id:
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Missing created pour primitiveId")
+    pour_key = (tfile, target.document_id, "POUR", pour_id)
+    if pour_key in before or pour_key not in after or not isinstance(after[pour_key], dict):
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk does not contain newly created PCB POUR atom")
+    val = after[pour_key]
+    if val.get("netName") != plan.meta["net"] or int(val.get("layerId", 0)) != int(plan.meta["layer"]):
+        raise EdaError("PERSISTENCE_UNVERIFIED", "Fresh disk PCB POUR atom net/layer does not match plan")
+    same_layer_pour_ids = {
+        p["primitiveId"] for p in (plan.baseline["snapshot"].get("pours") or [])
+        if int(p.get("layer", 0)) == int(plan.meta["layer"])
+    } | {pour_id}
+    allowed_poured_ids = {json.dumps(["POURED", pid], separators=(",", ":")) for pid in same_layer_pour_ids}
+    for key in before.keys() | after.keys():
+        old, new = before.get(key), after.get(key)
+        if old == new:
+            continue
+        file_name, scope, kind, entity_id = key
+        if file_name != tfile or scope != target.document_id:
+            raise EdaError("PERSISTENCE_UNVERIFIED", "Unplanned file or scope change detected during pour_pcb_copper")
+        if kind in {"DOCHEAD", "NET"}:
+            continue
+        if old is None and kind == "POUR" and entity_id == pour_id:
+            continue
+        if kind == "POURED" and entity_id in allowed_poured_ids:
+            continue
+        raise EdaError("PERSISTENCE_UNVERIFIED", f"Unplanned saved PCB atom change ({kind}/{entity_id}) detected during pour_pcb_copper")
+    return []
+
+
+def _verify_disk_pcb_rip_or_rollback(before: dict, after: dict, plan: Plan) -> list[str]:
+    target = plan.preview.target
+    tfile = _target_file(before, target)
+    applied = plan.applied_result or {}
+    del_lines = set(plan.meta.get("delete_line_ids") or [])
+    del_vias = set(plan.meta.get("delete_via_ids") or [])
+    del_pours = set(plan.meta.get("delete_pour_ids") or [])
+    res_lines = {l["primitiveId"]: l for l in applied.get("restoredLines") or []}
+    res_vias = {v["primitiveId"]: v for v in applied.get("restoredVias") or []}
+    res_pours = {p["primitiveId"]: p for p in applied.get("restoredPours") or []}
+    for lid in del_lines:
+        if (tfile, target.document_id, "LINE", lid) in after:
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Deleted LINE atom {lid} is still active on fresh disk")
+    for vid in del_vias:
+        if (tfile, target.document_id, "VIA", vid) in after:
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Deleted VIA atom {vid} is still active on fresh disk")
+    for pid in del_pours:
+        if (tfile, target.document_id, "POUR", pid) in after:
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Deleted POUR atom {pid} is still active on fresh disk")
+    for lid in res_lines:
+        if (tfile, target.document_id, "LINE", lid) not in after:
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Restored LINE atom {lid} is missing on fresh disk")
+    for vid in res_vias:
+        if (tfile, target.document_id, "VIA", vid) not in after:
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Restored VIA atom {vid} is missing on fresh disk")
+    for pid in res_pours:
+        if (tfile, target.document_id, "POUR", pid) not in after:
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Restored POUR atom {pid} is missing on fresh disk")
+    rebuild_layers = set(plan.meta.get("rebuild_layers") or [])
+    rebuilt_pour_ids = (
+        del_pours | set(res_pours)
+        | {p["primitiveId"] for p in (plan.baseline["snapshot"].get("pours") or []) if int(p.get("layer", 0)) in rebuild_layers}
+    )
+    allowed_poured_ids = {json.dumps(["POURED", pid], separators=(",", ":")) for pid in rebuilt_pour_ids}
+    for key in before.keys() | after.keys():
+        old, new = before.get(key), after.get(key)
+        if old == new:
+            continue
+        file_name, scope, kind, entity_id = key
+        if file_name != tfile or scope != target.document_id:
+            raise EdaError("PERSISTENCE_UNVERIFIED", f"Unplanned file or scope change detected during {plan.operation['action']}")
+        if kind in {"DOCHEAD", "NET"}:
+            continue
+        if new is None and ((kind == "LINE" and entity_id in del_lines)
+                            or (kind == "VIA" and entity_id in del_vias)
+                            or (kind == "POUR" and entity_id in del_pours)):
+            continue
+        if old is None and ((kind == "LINE" and entity_id in res_lines)
+                            or (kind == "VIA" and entity_id in res_vias)
+                            or (kind == "POUR" and entity_id in res_pours)):
+            continue
+        if kind == "POURED" and entity_id in allowed_poured_ids:
+            continue
+        raise EdaError("PERSISTENCE_UNVERIFIED", f"Unplanned saved PCB atom change ({kind}/{entity_id}) detected during {plan.operation['action']}")
+    return []
+
+
 def _verify_disk(before: dict, after: dict, plan: Plan) -> list[str]:
     op, target = plan.operation, plan.preview.target
     if op["action"] == "place_component":
@@ -928,6 +1282,12 @@ def _verify_disk(before: dict, after: dict, plan: Plan) -> list[str]:
         return _verify_disk_pcb_move(before, after, plan)
     if op["action"] == "sync_schematic_to_pcb":
         return _verify_disk_pcb_sync(before, after, plan)
+    if op["action"] == "route_pcb_net":
+        return _verify_disk_pcb_route(before, after, plan)
+    if op["action"] == "pour_pcb_copper":
+        return _verify_disk_pcb_pour(before, after, plan)
+    if op["action"] in {"rip_pcb_net", "rollback_routing_state"}:
+        return _verify_disk_pcb_rip_or_rollback(before, after, plan)
     baseline_component = next(c for c in plan.baseline["snapshot"]["components"] if c["primitiveId"] == op["component_id"])
     requested = op.get("properties") or {}
     inherited = baseline_component.get("properties", {})
@@ -990,6 +1350,41 @@ class ChangeManager:
         self.write_admission = asyncio.Lock()
         self.fences: dict[tuple, str] = {}
         self.outcome_unknown = False
+        self.routing_histories: dict[tuple, RoutingHistory] = {}
+
+    def _ensure_routing_history(self, target: Target, snapshot: dict, revision: str) -> RoutingHistory:
+        k = self.key(target)
+        history = self.routing_histories.get(k)
+        if history is None:
+            history = RoutingHistory(snapshot, revision)
+            self.routing_histories[k] = history
+        return history
+
+    async def get_routing_history(self, binding_id: str) -> dict:
+        target = self.sessions.target(binding_id)
+        if target.document_kind != "PCB":
+            raise EdaError("TARGET_MISMATCH", "PCB routing history requires a bound PCB document")
+        history = self.routing_histories.get(self.key(target))
+        if history is not None:
+            return {"target": target.model_dump(), "initialized": True, **history.export_view()}
+        if target.transport != "native":
+            raise EdaError("UNSUPPORTED_CAPABILITY", "PCB routing history requires a native PCB binding")
+        read = await self.sessions.read(binding_id, "inspect_document")
+        snap = read.get("snapshot") or {}
+        return {
+            "target": target.model_dump(),
+            "initialized": False,
+            "current_state_id": None,
+            "state_count": 0,
+            "protected_preexisting": {
+                "line_count": len(snap.get("lines") or []),
+                "via_count": len(snap.get("vias") or []),
+                "pour_count": len(snap.get("pours") or []),
+            },
+            "active_tracked_counts": {"lines": 0, "vias": 0, "pours": 0},
+            "tracked_copper_by_net": {},
+            "states": [],
+        }
 
     @staticmethod
     def key(target):
@@ -1536,8 +1931,16 @@ class ChangeManager:
             meta, expected_diff = await self._plan_connect(binding_id, target, op, baseline)
         elif action == "move_pcb_component":
             meta, expected_diff = await self._plan_pcb_move(target, op, baseline)
-        else:
+        elif action == "sync_schematic_to_pcb":
             meta, expected_diff = await self._plan_pcb_sync(target, op, baseline)
+        elif action == "route_pcb_net":
+            meta, expected_diff = await self._plan_pcb_route(target, op, baseline)
+        elif action == "pour_pcb_copper":
+            meta, expected_diff = await self._plan_pcb_pour(target, op, baseline)
+        elif action == "rip_pcb_net":
+            meta, expected_diff = await self._plan_pcb_rip(target, op, baseline)
+        else:
+            meta, expected_diff = await self._plan_pcb_rollback(target, op, baseline)
 
         self._fence(target)  # a different invocation may have become uncertain during preview reads
         preview = ChangePreview(preview_id=str(uuid.uuid4()), target=target, target_digest=digest(target.model_dump()),
@@ -1547,6 +1950,159 @@ class ChangeManager:
                                               meta=meta, meta_hash=digest(meta))
         return {**preview.model_dump(), "operation": op, "expected_difference": expected_diff,
                 "source_modified": False, "confirmation_required": True}
+
+    async def _plan_pcb_route(self, target: Target, op: dict, baseline: dict) -> tuple[dict, dict]:
+        if target.document_kind != "PCB":
+            raise EdaError("UNSUPPORTED_CAPABILITY", "route_pcb_net requires a bound PCB document")
+        net = op.get("net")
+        if not net:
+            raise EdaError("INVALID_ARGUMENT", "route_pcb_net requires a target net name")
+        verify_mode = op.get("verify_mode") or "refuse"
+        commit = op.get("commit", True)
+        planned = plan_pcb_route(
+            baseline["snapshot"],
+            net=net,
+            from_pad=op.get("from_pad"),
+            to_pad=op.get("to_pad"),
+            advice=op.get("advice"),
+        )
+        if not planned["ok"]:
+            sr = planned["stuck_report"]
+            raise EdaError("ROUTING_STUCK", sr["summary"], details={"stuck_report": sr})
+        meta = {
+            "net": net,
+            "lines": planned["lines"],
+            "vias": planned["vias"],
+            "connections": planned["connections"],
+            "verify_mode": verify_mode,
+            "commit": bool(commit),
+            "constraints": planned["constraints"],
+        }
+        expected_diff = {
+            "action": "route_pcb_net",
+            "pcb": target.document_id,
+            "net": net,
+            "verify_mode": verify_mode,
+            "commit": bool(commit),
+            "planned_line_count": planned["total_line_count"],
+            "planned_via_count": planned["total_via_count"],
+            "planned_length_mm": planned["total_length_mm"],
+            "planned_length_mil": planned["total_length_mil"],
+            "nodes_expanded": planned["total_nodes_expanded"],
+            "connections": planned["connections"],
+            "planned_lines": planned["lines"],
+            "planned_vias": planned["vias"],
+            "constraints": planned["constraints"],
+            "preexisting_copper_modified": False,
+            "post_apply_gate": "Native eda.pcb_Drc.checkDetailed baseline Delta (auto-refuse and rollback on any introduced violation when verify_mode='refuse')",
+            "metadata_policy": "Only newly created LINE/VIA atoms and PCB DOCHEAD/NET metadata may change; pre-existing copper and components remain untouched",
+        }
+        return meta, expected_diff
+
+    async def _plan_pcb_pour(self, target: Target, op: dict, baseline: dict) -> tuple[dict, dict]:
+        if target.document_kind != "PCB":
+            raise EdaError("UNSUPPORTED_CAPABILITY", "pour_pcb_copper requires a bound PCB document")
+        if not op.get("net") or "layer" not in op:
+            raise EdaError("INVALID_ARGUMENT", "pour_pcb_copper requires net and layer")
+        verify_mode = op.get("verify_mode") or "refuse"
+        commit = op.get("commit", True)
+        planned = plan_pcb_pour(
+            baseline["snapshot"],
+            net=op["net"],
+            layer=op["layer"],
+            inset_mm=op.get("inset_mm", 0.5),
+            polygon_mm=op.get("polygon_mm"),
+            fill_method=op.get("fill_method", "solid"),
+            preserve_silos=op.get("preserve_silos", False),
+            pour_name=op.get("pour_name"),
+            pour_priority=op.get("pour_priority", 1),
+            line_width_mm=op.get("line_width_mm", 0.254),
+        )
+        meta = {
+            **planned,
+            "verify_mode": verify_mode,
+            "commit": bool(commit),
+            "constraints": {
+                "layer": planned["layer"], "inset_mm": planned["inset_mm"],
+                "fill_method": planned["fill_method"], "preserve_silos": planned["preserve_silos"],
+                "line_width_mm": planned["line_width_mm"],
+            },
+        }
+        expected_diff = {
+            "action": "pour_pcb_copper",
+            "pcb": target.document_id,
+            "net": planned["net"],
+            "layer": planned["layer"],
+            "boundary_source": planned["boundary_source"],
+            "inset_mm": planned["inset_mm"],
+            "bbox_mm": planned["bbox_mm"],
+            "polygon_vertices_mm": planned["polygon_vertices_mm"],
+            "fill_method": planned["fill_method"],
+            "preserve_silos": planned["preserve_silos"],
+            "pour_name": planned["pour_name"],
+            "pour_priority": planned["pour_priority"],
+            "line_width_mm": planned["line_width_mm"],
+            "same_net_copper_present_on_layer": planned["same_net_copper_present_on_layer"],
+            "warnings": planned["warnings"],
+            "verify_mode": verify_mode,
+            "commit": bool(commit),
+            "preexisting_copper_modified": False,
+            "post_apply_gate": "Headless rebuildCopperRegionsByLayer + native eda.pcb_Drc.checkDetailed baseline Delta (auto-refuse and rollback on any introduced violation when verify_mode='refuse')",
+            "metadata_policy": "Only newly created POUR/POURED atoms (and same-layer POURED cache) plus PCB DOCHEAD/NET metadata may change",
+        }
+        return meta, expected_diff
+
+    async def _plan_pcb_rip(self, target: Target, op: dict, baseline: dict) -> tuple[dict, dict]:
+        if target.document_kind != "PCB":
+            raise EdaError("UNSUPPORTED_CAPABILITY", "rip_pcb_net requires a bound PCB document")
+        net = op.get("net")
+        if not net:
+            raise EdaError("INVALID_ARGUMENT", "rip_pcb_net requires a target net name")
+        history = self._ensure_routing_history(target, baseline["snapshot"], baseline["revision"])
+        rip = history.plan_rip(net, baseline["snapshot"], include_pours=op.get("include_pours", True))
+        expected_diff = {
+            "action": "rip_pcb_net",
+            "pcb": target.document_id,
+            "net": net,
+            "from_state_id": rip["parent_state_id"],
+            "delete_line_ids": rip["delete_line_ids"],
+            "delete_via_ids": rip["delete_via_ids"],
+            "delete_pour_ids": rip["delete_pour_ids"],
+            "preexisting_copper_protected": True,
+            "protected_preexisting_counts": {
+                "lines": len(history.preexisting_line_ids),
+                "vias": len(history.preexisting_via_ids),
+                "pours": len(history.preexisting_pour_ids),
+            },
+            "metadata_policy": "Only session-tracked copper primitives on this net are removed; pre-existing board copper and locked primitives are strictly untouched",
+        }
+        return rip, expected_diff
+
+    async def _plan_pcb_rollback(self, target: Target, op: dict, baseline: dict) -> tuple[dict, dict]:
+        if target.document_kind != "PCB":
+            raise EdaError("UNSUPPORTED_CAPABILITY", "rollback_routing_state requires a bound PCB document")
+        state_id = op.get("state_id")
+        if not state_id:
+            raise EdaError("INVALID_ARGUMENT", "rollback_routing_state requires a target state_id")
+        history = self.routing_histories.get(self.key(target))
+        if history is None:
+            raise EdaError("TARGET_MISMATCH", "No routing session history exists for this PCB yet")
+        rb = history.plan_rollback(state_id, baseline["snapshot"])
+        expected_diff = {
+            "action": "rollback_routing_state",
+            "pcb": target.document_id,
+            "from_state_id": rb["rolled_back_from"],
+            "target_state_id": rb["target_state_id"],
+            "delete_line_ids": rb["delete_line_ids"],
+            "delete_via_ids": rb["delete_via_ids"],
+            "delete_pour_ids": rb["delete_pour_ids"],
+            "restore_line_count": len(rb["restore_lines"]),
+            "restore_via_count": len(rb["restore_vias"]),
+            "restore_pour_count": len(rb["restore_pours"]),
+            "preexisting_copper_protected": True,
+            "metadata_policy": "Only session-tracked copper primitives are removed or restored; pre-existing board copper and components are strictly untouched",
+        }
+        return rb, expected_diff
 
     def _plan(self, target, request: ApplyRequest) -> Plan:
         plan = self.plans.get(request.preview_id)
@@ -1584,6 +2140,40 @@ class ChangeManager:
                 "rotation": plan.meta["target_rotation"],
                 "layer": plan.meta["target_layer"],
             }
+        if action == "route_pcb_net":
+            return {
+                "action": "route_pcb_net",
+                "net": plan.meta["net"],
+                "lines": plan.meta["lines"],
+                "vias": plan.meta["vias"],
+                "verify_mode": plan.meta["verify_mode"],
+                "commit": plan.meta["commit"],
+            }
+        if action == "pour_pcb_copper":
+            return {
+                "action": "pour_pcb_copper",
+                "net": plan.meta["net"],
+                "layer": plan.meta["layer"],
+                "polygon_source": plan.meta["polygon_source"],
+                "fill_method": plan.meta["fill_method"],
+                "preserve_silos": plan.meta["preserve_silos"],
+                "pour_name": plan.meta["pour_name"],
+                "pour_priority": plan.meta["pour_priority"],
+                "line_width_mil": plan.meta["line_width_mil"],
+                "verify_mode": plan.meta["verify_mode"],
+                "commit": plan.meta["commit"],
+            }
+        if action in {"rip_pcb_net", "rollback_routing_state"}:
+            return {
+                "action": action,
+                "delete_line_ids": plan.meta["delete_line_ids"],
+                "delete_via_ids": plan.meta["delete_via_ids"],
+                "delete_pour_ids": plan.meta["delete_pour_ids"],
+                "restore_lines": plan.meta.get("restore_lines") or [],
+                "restore_vias": plan.meta.get("restore_vias") or [],
+                "restore_pours": plan.meta.get("restore_pours") or [],
+                "rebuild_layers": plan.meta.get("rebuild_layers") or [],
+            }
         return {"action": "sync_schematic_to_pcb", "schematic_uuid": plan.meta["schematic_uuid"]}
 
     async def apply(self, binding_id: str, request: ApplyRequest) -> dict:
@@ -1619,11 +2209,163 @@ class ChangeManager:
                 self.outcome_unknown = True
                 self.fences[self.key(target)] = "OUTCOME_UNKNOWN"
                 raise EdaError("OUTCOME_UNKNOWN", "Write interrupted; never retry automatically") from exc
+
+            action = plan.operation["action"]
+            if action in {"route_pcb_net", "pour_pcb_copper"} and result.get("committed") is False:
+                drc_delta = {
+                    "drc_before": result.get("drcBefore"),
+                    "drc_after": result.get("drcAfter"),
+                    "introduced_violations": result.get("introducedViolations") or [],
+                    "resolved_violations": result.get("resolvedViolations") or [],
+                }
+                conns = plan.meta.get("connections") or []
+                from_pad = conns[0].get("from_pad") if conns else None
+                to_pad = conns[0].get("to_pad") if conns else None
+                stuck = (
+                    build_drc_stuck_report(
+                        plan.baseline["snapshot"],
+                        net=plan.meta["net"],
+                        from_pad=from_pad,
+                        to_pad=to_pad,
+                        introduced_violations=drc_delta["introduced_violations"],
+                        constraints=plan.meta.get("constraints") or {},
+                        action=action,
+                    )
+                    if result.get("wouldRefuse") or result.get("refused")
+                    else None
+                )
+                if result.get("dryRun") is True:
+                    plan.state = "verified"  # dry-run cleanly rolled back; no persistence fence
+                    plan.baseline.clear()
+                    return {
+                        "ok": True,
+                        "preview_id": request.preview_id,
+                        "dry_run": True,
+                        "committed": False,
+                        "rolled_back": True,
+                        "would_refuse": bool(result.get("wouldRefuse", False)),
+                        "execution_status": "dry_run_rolled_back",
+                        "persistence_status": "not_applicable",
+                        "drc_delta": drc_delta,
+                        **({"rebuilt_fill_count": result.get("rebuiltFillCount")} if action == "pour_pcb_copper" else {}),
+                        **({"stuck_report": stuck} if stuck is not None else {}),
+                    }
+                plan.state = "rejected"
+                plan.baseline.clear()
+                assert stuck is not None
+                raise EdaError(
+                    "DRC_REFUSED",
+                    stuck["summary"],
+                    details={"rolled_back": True, "drc_delta": drc_delta, "stuck_report": stuck},
+                )
+
             plan.state = "applied"
             plan.applied_result = result
             self.fences[self.key(target)] = "PERSISTENCE_UNVERIFIED"
             return {"ok": True, "preview_id": request.preview_id, "execution_status": "executed",
                     "persistence_status": "unverified", "verification_status": "pending", "result": result}
+
+    def _record_routing_state(self, target: Target, plan: Plan, after_revision: str) -> dict:
+        action = plan.operation["action"]
+        if action not in {"route_pcb_net", "pour_pcb_copper", "rip_pcb_net", "rollback_routing_state"}:
+            return {}
+        history = self._ensure_routing_history(target, plan.baseline["snapshot"], plan.baseline["revision"])
+        applied = plan.applied_result or {}
+        if action == "route_pcb_net":
+            state = history.record_added(
+                action=action,
+                revision=after_revision,
+                summary={
+                    "net": plan.meta["net"],
+                    "added_lines": len(applied.get("createdLines") or []),
+                    "added_vias": len(applied.get("createdVias") or []),
+                },
+                lines=applied.get("createdLines") or [],
+                vias=applied.get("createdVias") or [],
+            )
+        elif action == "pour_pcb_copper":
+            pour = applied.get("pour") or {}
+            state = history.record_added(
+                action=action,
+                revision=after_revision,
+                summary={
+                    "net": plan.meta["net"],
+                    "layer": plan.meta["layer"],
+                    "pour_id": pour.get("primitiveId"),
+                    "rebuilt_fill_count": applied.get("rebuiltFillCount", 0),
+                },
+                pours=[{
+                    "primitiveId": pour["primitiveId"],
+                    "net": plan.meta["net"],
+                    "layer": plan.meta["layer"],
+                    "polygon_source": plan.meta["polygon_source"],
+                    "fill_method": plan.meta["fill_method"],
+                    "preserve_silos": plan.meta["preserve_silos"],
+                    "pour_name": plan.meta["pour_name"],
+                    "pour_priority": plan.meta["pour_priority"],
+                    "line_width_mil": plan.meta["line_width_mil"],
+                }],
+            )
+        elif action == "rip_pcb_net":
+            state = history.record_transition(
+                action=action,
+                parent_state_id=plan.meta["parent_state_id"],
+                revision=after_revision,
+                summary={
+                    "net": plan.meta["net"],
+                    "deleted_lines": len(plan.meta["delete_line_ids"]),
+                    "deleted_vias": len(plan.meta["delete_via_ids"]),
+                    "deleted_pours": len(plan.meta["delete_pour_ids"]),
+                },
+                deleted_item_keys=plan.meta["deleted_item_keys"],
+                restored_items={},
+            )
+        else:
+            restored_items: dict[str, dict] = {}
+            restore_pours_by_key = {s["item_key"]: s for s in plan.meta.get("restore_pours") or []}
+            for ln in applied.get("restoredLines") or []:
+                k = ln["item_key"]
+                restored_items[k] = {
+                    "item_key": k, "kind": "line", "net": str(ln["net"]), "layer": int(ln["layer"]),
+                    "primitive_id": ln["primitiveId"],
+                    "geometry": {
+                        "net": str(ln["net"]), "layer": int(ln["layer"]),
+                        "startX": float(ln["startX"]), "startY": float(ln["startY"]),
+                        "endX": float(ln["endX"]), "endY": float(ln["endY"]), "width": float(ln["width"]),
+                    },
+                }
+            for v in applied.get("restoredVias") or []:
+                k = v["item_key"]
+                restored_items[k] = {
+                    "item_key": k, "kind": "via", "net": str(v["net"]), "layer": None,
+                    "primitive_id": v["primitiveId"],
+                    "geometry": {
+                        "net": str(v["net"]), "x": float(v["x"]), "y": float(v["y"]),
+                        "holeDiameter": float(v["holeDiameter"]), "diameter": float(v["diameter"]),
+                    },
+                }
+            for p in applied.get("restoredPours") or []:
+                k = p["item_key"]
+                spec = restore_pours_by_key[k]
+                restored_items[k] = {
+                    "item_key": k, "kind": "pour", "net": str(spec["net"]), "layer": int(spec["layer"]),
+                    "primitive_id": p["primitiveId"],
+                    "geometry": {k2: v2 for k2, v2 in spec.items() if k2 != "item_key"},
+                }
+            state = history.record_transition(
+                action=action,
+                parent_state_id=plan.meta["target_state_id"],
+                revision=after_revision,
+                summary={
+                    "rolled_back_from": plan.meta["rolled_back_from"],
+                    "target_state_id": plan.meta["target_state_id"],
+                    "deleted_count": len(plan.meta["deleted_item_keys"]),
+                    "restored_count": len(restored_items),
+                },
+                deleted_item_keys=plan.meta["deleted_item_keys"],
+                restored_items=restored_items,
+            )
+        return {"routing_state_id": state.state_id, "routing_history_summary": history.export_view()}
 
     async def save(self, binding_id: str, request: ApplyRequest) -> dict:
         guard("save_and_verify", mode=self.settings.mode, confirm=request.confirm)
@@ -1643,6 +2385,7 @@ class ChangeManager:
                     details["placed_component"]["imported_library_scopes"] = imported_scopes
                 if "sync_verified" in details:
                     details["sync_verified"]["imported_library_scopes"] = imported_scopes
+                routing_meta = self._record_routing_state(target, plan, after["revision"])
             except BaseException as exc:
                 plan.state = "persistence_unverified"
                 self.fences[self.key(target)] = "PERSISTENCE_UNVERIFIED"
@@ -1652,8 +2395,8 @@ class ChangeManager:
             self.fences.pop(self.key(target), None)
             return {"ok": True, "preview_id": request.preview_id, "execution_status": "executed", "verification_status": "verified",
                     "persistence_status": "verified", "engineering_check_status": "unavailable", "revision": after["revision"],
-                    "stages": PersistenceState().stages, "evidence": evidence, **details,
-                    "scope": "Current local folder project atoms and fresh schematic snapshot; not manufacturing sign-off"}
+                    "stages": PersistenceState().stages, "evidence": evidence, **details, **routing_meta,
+                    "scope": "Current local folder project atoms and fresh snapshot; not manufacturing sign-off"}
 
 
 def save_and_verify(*, confirm: bool = False):
