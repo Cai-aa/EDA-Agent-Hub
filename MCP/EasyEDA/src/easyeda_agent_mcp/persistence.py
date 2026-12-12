@@ -1367,6 +1367,12 @@ class ChangeManager:
         history = self.routing_histories.get(self.key(target))
         if history is not None:
             return {"target": target.model_dump(), "initialized": True, **history.export_view()}
+        if target.transport == "gateway":
+            raise EdaError(
+                "UNSUPPORTED_CAPABILITY",
+                "Gateway compatibility track currently allows read-only diagnosis and review only; "
+                "PCB routing history/writes require host-certified persistence barriers on V3.2+/web targets",
+            )
         if target.transport != "native":
             raise EdaError("UNSUPPORTED_CAPABILITY", "PCB routing history requires a native PCB binding")
         read = await self.sessions.read(binding_id, "inspect_document")
@@ -1873,6 +1879,12 @@ class ChangeManager:
 
     async def preview(self, binding_id: str, operation: ChangeOperation) -> dict:
         target = self.sessions.target(binding_id)
+        if target.transport == "gateway":
+            raise EdaError(
+                "UNSUPPORTED_CAPABILITY",
+                "Gateway compatibility track currently allows read-only diagnosis and review only; "
+                "design writes require host-certified persistence barriers on V3.2+/web targets before unlocking",
+            )
         self._fence(target)
         for identifier, previous in list(self.plans.items()):
             if previous.state in {"verified", "rejected"} or (previous.state == "previewed" and self.clock() >= previous.deadline):
@@ -2179,6 +2191,12 @@ class ChangeManager:
     async def apply(self, binding_id: str, request: ApplyRequest) -> dict:
         guard("apply_change", mode=self.settings.mode, confirm=request.confirm)
         target = self.sessions.target(binding_id)
+        if target.transport == "gateway":
+            raise EdaError(
+                "UNSUPPORTED_CAPABILITY",
+                "Gateway compatibility track currently allows read-only diagnosis and review only; "
+                "design writes require host-certified persistence barriers on V3.2+/web targets before unlocking",
+            )
         async with self.write_admission, self.locks.setdefault(self.key(target), asyncio.Lock()):
             self._fence(target)
             plan = self._plan(target, request)
@@ -2370,6 +2388,12 @@ class ChangeManager:
     async def save(self, binding_id: str, request: ApplyRequest) -> dict:
         guard("save_and_verify", mode=self.settings.mode, confirm=request.confirm)
         target = self.sessions.target(binding_id)
+        if target.transport == "gateway":
+            raise EdaError(
+                "UNSUPPORTED_CAPABILITY",
+                "Gateway compatibility track currently allows read-only diagnosis and review only; "
+                "save/reload persistence verification requires host-certified barriers on V3.2+/web targets before unlocking",
+            )
         async with self.write_admission, self.locks.setdefault(self.key(target), asyncio.Lock()):
             if self.outcome_unknown:
                 raise EdaError("OUTCOME_UNKNOWN", "An uncertain native write blocks save/reload too; no automatic retry")

@@ -1,1 +1,1 @@
-"""Native read-only adapter and offline reader; Gateway reserved for V2."""
+"""Native 4.1.128 adapter, offline reader, and optional read-only Gateway compatibility transport."""

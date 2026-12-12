@@ -166,8 +166,21 @@ def detect_environment(settings: Settings) -> dict:
         installations.append({"exe": str(canonical), "product": executable_product(canonical),
                               "build": passive_build(canonical) or build or "unverified", "exe_sha256": digest.hexdigest(),
                               "identity": "official_name_candidate_not_signature_attestation"})
+    bridge_script = Path(__file__).resolve().parents[2] / "bridge" / "server.mjs"
+    gateway_info = {
+        "status": "unverified_v2",
+        "track": "optional_read_only_compatibility",
+        "recommended_primary": "native (V4.1.118+)",
+        "bridge_present": bridge_script.is_file(),
+        "node_detected": bool(shutil.which("node")),
+        "configured_url": bool(settings.gateway_url),
+        "spawn_enabled": bool(settings.gateway_spawn and settings.transport == "gateway"),
+        "writes_enabled": False,
+        "host_certified": False,
+    }
     return {"status": "detected" if installations else "not_installed", "installations": installations,
             "platform": platform.system(), "mode": settings.mode, "gateway": "unverified_v2",
+            "gateway_track": gateway_info,
             "note": "Passive discovery only; filenames are not cryptographic publisher verification"}
 
 

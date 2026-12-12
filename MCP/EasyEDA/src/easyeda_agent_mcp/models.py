@@ -28,7 +28,7 @@ class Target(StrictModel):
     document_kind: str = "unknown"
     session_id: str = Field(min_length=1, max_length=512)
     connection_epoch: str
-    transport: Literal["native", "offline"]
+    transport: Literal["native", "offline", "gateway"]
     local_path: str | None = None
 
 

@@ -59,7 +59,12 @@ artifact subdir (never the source project), gates verified output on clean nativ
 PCB DRC + schematic-PCB parity + saved disk sync, independently validates RS-274X
 Gerber, Excellon drill, BOM, and Pick-and-Place (CPL), and atomically publishes a
 SHA-256 manifest. Never orders or uploads files externally. Vendor black-box
-autorouting (submit_routing_job / autoRouting) and Gateway/Node remain unsupported.
+autorouting (submit_routing_job / autoRouting) remains unsupported.
+Optional Gateway compatibility track (official Run API Gateway + pinned local
+loopback Node Bridge) supports read-only diagnosis/review only (schematic/PCB
+inspection, authoritative eda.sch_Netlist, library readback, DRC, parity, Delta);
+all Gateway design writes, save/reload, and fabrication package export return
+UNSUPPORTED_CAPABILITY and never fall back across transports.
 Load only the workflow reference relevant to the current task.
 """
 TOOL_PARAMETERS: dict[str, set[str]] = {}
@@ -90,6 +95,7 @@ async def native_lifespan(_server):
         yield {}
     finally:
         await sessions.native.close()
+        await sessions.gateway.close()
 
 
 mcp = StrictMCPServer("easyeda-agent-mcp", instructions=INSTRUCTIONS, version="0.1.0", lifespan=native_lifespan)
@@ -161,6 +167,20 @@ def easyeda_get_capabilities() -> dict:
                 "rollback_routing_state": "immutable_session_history_target_probe_required",
                 "vendor_blackbox_autoroute": "unsupported_capability",
                 "confirmation": "strict boolean true plus preview_id/target_digest/base_revision/epoch", "timeout": "OUTCOME_UNKNOWN_no_retry"},
+            "gateway_track": {
+                "protocol": "official easyeda/eext-run-api-gateway (service=easyeda-bridge, ports 49620-49629)",
+                "bridge": "optional pinned zero-dep local loopback Node.js >=20 bridge (MCP/EasyEDA/bridge/server.mjs)",
+                "default_mode": "read_only",
+                "read_operations": ["list_sessions", "list_documents", "bind_target", "inspect_project",
+                                    "inspect_document", "inspect_pins", "inspect_pcb_pad_neighborhood",
+                                    "inspect_pcb_open_connections", "search_library", "inspect_library_device",
+                                    "query_schematic_nets", "check_design", "review_design"],
+                "design_writes": "unsupported_capability",
+                "save_and_reload": "unsupported_capability",
+                "fabrication_export": "unsupported_capability",
+                "live_host_status": "unverified",
+                "cross_track_fallback": False,
+            },
             "offline": {"inspect_project": "available", "inspect_document": "available",
                         "inspect_pins": "static_only", "compare_designs": "available",
                         "native_netlist": "unavailable", "native_check": "unavailable"}}
@@ -328,7 +348,7 @@ async def easyeda_review_design(
 ) -> dict:
     """Review schematic expectations/DRC+Delta or native PCB DRC/schematic-parity+Delta."""
     target = sessions.target(binding_id)
-    if target.document_kind == "PCB" and target.transport == "native":
+    if target.document_kind == "PCB" and target.transport in {"native", "gateway"}:
         params = {"schematic_netlist": schematic_netlist} if schematic_netlist is not None else {}
         doc = await sessions.read(binding_id, "inspect_document", params)
         try:
@@ -410,7 +430,9 @@ def capabilities_resource() -> str:
     # This resource never launches an executable.
     return json.dumps({"mode": settings.mode, "offline": "available", "native": "measured_4.1.128_subset",
                        "fabrication": "artifact_write_gerber_drill_bom_cpl_manifest",
-                       "gateway": "unverified_v2", "writes": "controlled_target_probe_required" if settings.mode == "controlled_write" else "blocked_by_mode",
+                       "gateway": "unverified_v2",
+                       "gateway_track": "optional_read_only_pinned_loopback_bridge_writes_closed",
+                       "writes": "controlled_target_probe_required" if settings.mode == "controlled_write" else "blocked_by_mode",
                        "native_netlist_api": "eda.sch_Netlist", "agent_tool": "easyeda_get_capabilities"})
 
 

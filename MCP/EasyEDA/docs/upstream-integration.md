@@ -10,7 +10,9 @@
 | Official local JLCEDA desktop metadata/CLI/MCP | installation/build/hash, targeted API/format contracts, real wire and persistence calibration | Windows 4.1.128.eafc08c8 live-tested; historical 3.2.186 help timeout retained in compatibility.md |
 | Official targeted API/format docs and disposable native exports | Source/pin/netlist/check/wait signatures, real header/object format, sanitized test specimen | no full documentation corpus or vendor runtime implementation imported; built-in standard-library data fragments remain in the native fixture and are explicitly identified in its PROVENANCE.md |
 | `zhoushoujianwork/easyeda-agent` installed discovery Skill | understand separation from existing Go CLI/daemon ecosystem | metadata states 1.5.2/MIT; not independently audited; no source, Skill text, connector, example, fixture or submodule imported |
-| `hyl64/jlcmcp`, official Run API Gateway | architectural context for optional V2 bridge only | no version selected, license/protocol **unverified**; no code/package downloaded or copied |
+| `easyeda/eext-run-api-gateway` (official JLCEDA/EasyEDA extension) | Wire protocol specification verified via GitHub API for optional V2 Gateway compatibility track | Version **1.0.9**, commit `72f2f17ef594bd4af761aed476699c56e7eb2c17`, license **Apache-2.0**; inspected `src/index.ts` for exact port range (`49620–49629`), `/eda` WS handshake (`service: "easyeda-bridge"`), `register`/`windowId`, `ping`/`pong`, and `execute`/`result`/`error` envelope; **no code copied or vendored** |
+| `easyeda/easyeda-api-skill` (official skill repo) | Protocol cross-check for `/health` & `/eda-windows` compatibility only | Version **1.1.104**, commit `ea284cae493470591cff6fa8b4887b3f14cc8d76`, GitHub top-level SPDX license field **`null`** (unspecified); **zero code copied or vendored**; our `MCP/EasyEDA/bridge/` is an independent clean-room zero-dependency implementation |
+| `hyl64/jlcmcp` | Historical architectural context only | Not selected, not audited; zero code/package downloaded or copied |
 
 The runtime, tests, historical fixture-1 schema and workflow prose were independently
 written for this repository. **No third-party vendor runtime, GPL/AGPL or unknown-
@@ -34,12 +36,25 @@ versions and upstream package hashes for reproducibility; dependency licenses
 remain their respective upstream licenses. This note does not invent a root
 repository license or substitute for a distribution license audit.
 
-## Before V2 Node integration
+## V2 Optional Node Bridge Dependency & License Audit
 
-Select and pin an exact bridge release/commit, record license and artifact hash,
-audit transitive dependencies, and measure the official Gateway's roles,
-handshake/port/token/origin behavior using explicitly authorized demo sessions.
-If licensing is unknown or copyleft obligations are unresolved, integrate by
-independent protocol implementation or do not ship it. Never silently use
-`npx latest`, install a private extension, or claim a handshake string alone is
-secure authentication. Python retains target/policy/domain/review ownership.
+The optional Gateway bridge under `MCP/EasyEDA/bridge/` (`server.mjs`,
+`ws_server.mjs`, `package.json`, `package-lock.json`) is an independent
+clean-room implementation written for this repository:
+
+- **Runtime npm dependencies**: **0** (`"dependencies": {}` in `package.json`
+  and `package-lock.json` lockfileVersion 3). Uses exclusively Node.js >= 20
+  standard library modules (`node:http`, `node:crypto`, `node:events`).
+- **No third-party/copyleft code**: Zero GPL/AGPL/unknown-license code copied
+  or linked. No `node_modules/` required at runtime; `node_modules/` is ignored
+  in `.gitignore` and excluded from Python sdist/wheel via `MANIFEST.in`.
+- **No silent remote execution**: Never invokes `npx latest` or downloads remote
+  packages. Controlled subprocess spawning requires explicit
+  `EASYEDA_MCP_TRANSPORT=gateway` + `EASYEDA_MCP_GATEWAY_SPAWN=1`, `shell=False`,
+  Node >= 20 verification, and strictly the trusted built-in `bridge/server.mjs`.
+- **Protocol & security honesty**: Implements only the verified official
+  `eext-run-api-gateway` (Apache-2.0) wire protocol; does not install `.eext`
+  extensions, does not alter user EDA permissions, explicitly warns that the
+  `"easyeda-bridge"` handshake string is not strong authentication, and keeps
+  all Gateway design writes, save/reload, and fabrication exports closed
+  (`UNSUPPORTED_CAPABILITY`) while real V3.2+/web hosts remain `unverified`.

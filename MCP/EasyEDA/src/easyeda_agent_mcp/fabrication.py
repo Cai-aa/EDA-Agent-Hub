@@ -1415,6 +1415,12 @@ async def build_fabrication_package(
     target: Target = sessions.target(binding_id)
 
     # Gate 1: Target, fence, sandbox, saved revision & unsaved dirty check
+    if target.transport == "gateway":
+        raise EdaError(
+            "UNSUPPORTED_CAPABILITY",
+            "Gateway compatibility track currently allows read-only diagnosis and review only; "
+            "fabrication package export requires a certified native 4.1.128 local PCB target",
+        )
     if target.transport != "native":
         raise EdaError("UNSUPPORTED_CAPABILITY", "Fabrication export requires a live native 4.1.128 PCB target")
     if target.document_kind != "PCB":

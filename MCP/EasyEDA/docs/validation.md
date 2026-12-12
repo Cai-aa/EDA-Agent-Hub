@@ -86,15 +86,41 @@ Delivered:
     independent Python RS-274X Gerber, Excellon drill, BOM, and CPL validators;
     writes per-file SHA-256 `manifest.json` (with non-DFM/non-sign-off
     disclaimer); and atomically publishes via `os.replace`.
-- Parent MCP lifespan closes its private upstream child. Live setup explicitly
-  destroys every owned editor session and deletes its disposable project folders.
+- **Optional V2 Gateway compatibility track (read-only diagnosis/review)**:
+  - Zero-dependency local loopback Node.js >= 20 bridge (`MCP/EasyEDA/bridge/server.mjs`,
+    `ws_server.mjs`, `package.json`, `package-lock.json`, `dependencies: {}`)
+    strictly implementing the verified `easyeda/eext-run-api-gateway` v1.0.9
+    (Apache-2.0) wire protocol on `127.0.0.1:49620–49629` with single-session
+    Bearer auth, Host/Origin hardening, masked RFC 6455 frame & byte limits,
+    multi-window `windowId` + `connectionEpoch` tracking, zombie cleanup, and
+    clean parent stdin-EOF teardown (`--exit-on-stdin-eof`).
+  - Python `transports/gateway.py` + `gateway_templates.py` supporting loopback
+    URL validation (anti-SSRF), `shell=False` Node >= 20 + trusted built-in
+    script validation (never `npx`), 49620–49629 discovery, audited read-only
+    `eda.*` templates with JSON-serialized parameter binding (both V4 Source and
+    V3.2 fallback), full schematic & PCB read-only parity + Baseline Delta review,
+    zero cross-track drift, and strict `UNSUPPORTED_CAPABILITY` refusal for all
+    Gateway design writes, save/reload, and fabrication package export.
+  - Real local Node Bridge + simulated official `eext-run-api-gateway` WS
+    protocol end-to-end (including real outer Python `stdio` MCP `ClientSession`
+    spawning and cleaning up the Node Bridge subprocess) is **automated and
+    verified in pytest**.
+  - **Real EasyEDA V3.2+ desktop and web edition live hosts remain `unverified`**
+    (never installs `.eext` or alters user EDA permissions; explicit opt-in
+    `EASYEDA_MCP_GATEWAY_LIVE_TEST=1` acceptance test provided in
+    `tests/test_live_gateway.py`).
+- Parent MCP lifespan closes its private upstream child and any spawned Gateway
+  bridge subprocess. Live setup explicitly destroys every owned editor session
+  and deletes its disposable project folders.
 
 **Do not claim connected-component movement (schematic or PCB with attached copper),
 locked PCB movement, cross-page/multi-part wiring, multi-part placement, vendor
 black-box autorouting (`submit_routing_job` / `pcb_Document.autoRouting`),
 inner-layer/4+-layer routing, PCB pin-to-pad remapping, native panel engineering
-reads/writes, automated ordering/upload, full vendor format semantics,
-cross-platform live certification or manufacturer DFM/human engineering sign-off.**
+reads/writes, Gateway design writes/save/fabrication export, live real-host
+V3.2+/web Gateway certification, automated ordering/upload, full vendor format
+semantics, cross-platform live certification or manufacturer DFM/human
+engineering sign-off.**
 
 ## Commands and observed results
 
@@ -104,7 +130,7 @@ CPython **3.13.2**, MCP **2.3.0**, Pydantic **2.14.4**, pytest **9.2.0**.
 
 ```powershell
 MCP/EasyEDA/.venv/Scripts/python -m pytest MCP/EasyEDA/tests -q --tb=short
-# 279 passed, 5 skipped (all five live tests require explicit opt-in)
+# 314 passed, 6 skipped (5 native live tests + 1 live Gateway test require explicit opt-in)
 
 MCP/EasyEDA/.venv/Scripts/python MCP/EasyEDA/stdio_smoke.py
 # stdio_ok=true tools=23 resources=2 offline_read_only=true
@@ -119,7 +145,15 @@ MCP/EasyEDA/.venv/Scripts/python MCP/EasyEDA/probe_environment.py
 # passive/diagnostic run launches no MCP server or project
 
 uv build --project MCP/EasyEDA --out-dir MCP/EasyEDA/dist
-# sdist + py3-none-any wheel built successfully (ignored output)
+# sdist + py3-none-any wheel built successfully (verified free of node_modules/caches)
+
+# Optional live Gateway host verification (requires manually installed official
+# eext-run-api-gateway + user-enabled "Allow external interaction"):
+$env:EASYEDA_MCP_GATEWAY_LIVE_TEST='1'
+$env:EASYEDA_MCP_GATEWAY_SPAWN='1'
+MCP/EasyEDA/.venv/Scripts/python -m pytest MCP/EasyEDA/tests/test_live_gateway.py -q -s --tb=short
+Remove-Item Env:EASYEDA_MCP_GATEWAY_LIVE_TEST
+Remove-Item Env:EASYEDA_MCP_GATEWAY_SPAWN
 
 # Explicit real editor integration, including actual OUTER stdio MCP
 # (SCH + PCB Sync/Move + Routing/Pour/Rollback + Fabrication):
@@ -366,14 +400,19 @@ incomplete/authoritative=false.
    same-user writer racing the final check. Quiesce other writers; undo is not a
    transaction. Fences/plans are process-local; restarting must not bypass outcome
    investigation. No automatic write retry/reconnect is implemented.
-4. Only the exact local Windows native profile is certified. Other V4 builds,
-   macOS/Linux native hosts, cloud persistence, positional schemas and full format
-   semantics require separate probes/tests. Old 3.x and unknown native profiles
-   remain safely closed. Gateway/Node and vendor black-box autorouting remain unsupported.
-   Local fabrication validation never replaces manufacturer DFM, impedance
-   engineering, supply-chain procurement, or human engineering sign-off.
+4. Only the exact local Windows native profile is certified for writes. Other V4
+   builds, macOS/Linux native hosts, cloud persistence, positional schemas and
+   full format semantics require separate probes/tests. Old 3.x and unknown
+   native profiles remain safely closed for native CLI/MCP. The optional V2
+   Gateway compatibility track has been verified end-to-end against the real
+   pinned local Node Bridge + simulated official extension WS protocol, while
+   real V3.2+ desktop / web live hosts remain `unverified` and all Gateway
+   writes/save/fabrication exports return `UNSUPPORTED_CAPABILITY`. Vendor
+   black-box autorouting remains unsupported. Local fabrication validation never
+   replaces manufacturer DFM, impedance engineering, supply-chain procurement,
+   or human engineering sign-off.
 5. Historical V3.2.186 help timeout and its safety fix remain in compatibility.md;
    it is not rewritten as a successful native probe.
 
-Only `MCP/EasyEDA` is changed. Local branch: `feat/easyeda-pcb-routing`; no
-push, PR, GitHub/API or remote operation is performed.
+Only `MCP/EasyEDA` is changed. Local branch: `feat/easyeda-gateway`; no
+push, PR, GitHub/API write or remote operation is performed.

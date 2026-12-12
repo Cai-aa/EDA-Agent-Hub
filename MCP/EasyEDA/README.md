@@ -1,8 +1,11 @@
 # EasyEDA Pro / JLCEDA Pro MCP
 
 Independent Python stdio MCP package. **Read-only by default; V1 controlled writes
-are explicit opt-in.** No Node dependency, third-party `easyeda` CLI, GUI fallback,
-automatic extension installation or client configuration changes.
+are explicit opt-in.** Default pure-Python install has zero Node dependency; an
+optional pinned zero-dependency Node.js >= 20 loopback bridge (`bridge/`) enables
+the read-only V2 Gateway compatibility track for official Run API Gateway hosts.
+No third-party `easyeda` CLI, GUI fallback, silent `npx` download, automatic
+extension installation or client configuration changes.
 
 [中文](README.zh-CN.md) · [Architecture](ARCHITECTURE.md) ·
 [Measured compatibility](docs/compatibility.md) · [Tools](docs/tool-inventory.md) ·
@@ -63,12 +66,25 @@ automatic extension installation or client configuration changes.
   saved disk sync, validates every artifact independently in Python with
   Zip-Slip/Zip-Bomb guards, and atomically publishes a per-file SHA-256
   `manifest.json` (`verified` vs strictly isolated `diagnostic_only`).
+- **Optional V2 Gateway compatibility track (read-only diagnosis/review)**:
+  connects to the official `easyeda/eext-run-api-gateway` extension over local
+  loopback (`127.0.0.1:49620–49629`) using either an existing loopback bridge
+  (`EASYEDA_MCP_GATEWAY_URL` + `EASYEDA_MCP_GATEWAY_TOKEN`) or explicit
+  `EASYEDA_MCP_TRANSPORT=gateway` + `EASYEDA_MCP_GATEWAY_SPAWN=1` (spawning the
+  pinned zero-dependency Node.js >= 20 `MCP/EasyEDA/bridge/server.mjs` with
+  single-session Bearer auth; see [bridge config example](examples/bridge_config.example.json)).
+  Runs strictly audited read-only `eda.*` templates (schematic/PCB/netlist/
+  library/DRC/parity/Delta) with zero cross-track drift. Real Node Bridge +
+  simulated extension WS protocol is verified end-to-end; **real V3.2+ desktop
+  and web hosts remain `unverified`** (opt-in live check via
+  `EASYEDA_MCP_GATEWAY_LIVE_TEST=1`), and all Gateway design writes, save/reload,
+  and fabrication exports return **`UNSUPPORTED_CAPABILITY`**.
 - Connected-component movement (schematic or PCB with attached copper), locked
   PCB movement, multi-part/cross-page wiring, multi-part placement, vendor
   black-box autorouting (`submit_routing_job` / `pcb_Document.autoRouting`),
-  inner-layer/4+-layer routing, native panel reads/writes, Gateway, and
-  automated ordering/upload remain **UNSUPPORTED_CAPABILITY**. See measured
-  limitations, not blanket claims.
+  inner-layer/4+-layer routing, native panel reads/writes, Gateway design writes/
+  save/fabrication export, and automated ordering/upload remain
+  **UNSUPPORTED_CAPABILITY**. See measured limitations, not blanket claims.
 
 Only official `eda.sch_Netlist` establishes actual pin connectivity. Offline
 labels/geometry are never proof of connectivity, NC, ERC/DRC or manufacturability.
