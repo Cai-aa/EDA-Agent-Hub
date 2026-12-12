@@ -1,8 +1,9 @@
 # 嘉立创 EDA 专业版 / EasyEDA Pro MCP
 
 独立 Python stdio MCP 包，与 KiCad、ADS 平级。**默认只读；V1 受控写入须明确启用。**
-不引入 Node 强依赖，不使用第三方 `easyeda` CLI，不以 GUI、任意 JS 或 shell 兜底，
-不自动安装扩展、注册 MCP 或修改用户配置。
+默认纯 Python 安装零 Node 依赖；仅在显式启用 V2 `gateway` 兼容轨时按需使用内置固定版零依赖
+Node.js >= 20 本地 Loopback Bridge（`bridge/`，严禁静默 `npx latest`）。不使用第三方
+`easyeda` CLI，不以 GUI、任意 JS 或 shell 兜底，不自动安装扩展、注册 MCP 或修改用户配置。
 
 [English](README.md) · [架构](ARCHITECTURE.md) · [兼容矩阵](docs/compatibility.md) ·
 [工具](docs/tool-inventory.md) · [实测证据](docs/validation.md)
@@ -47,9 +48,20 @@
   Excellon 钻孔归档、UTF-16LE TSV BOM、UTF-16LE TSV 贴片坐标（CPL）及可选 3D STEP，
   经 Zip-Slip / 压缩炸弹安全解压与独立 Python 解析器逐项校验，最终生成逐文件 SHA-256
   `manifest.json` 并原子发布（`verified` 与 `diagnostic_only` 严格隔离；绝不自动下单或上传）。
+- **可选 V2 Gateway 兼容轨（只读诊断/审查）**：仅对接官方 `easyeda/eext-run-api-gateway`
+  协议（`127.0.0.1:49620–49629`），支持通过 `EASYEDA_MCP_GATEWAY_URL` +
+  `EASYEDA_MCP_GATEWAY_TOKEN` 连接已有本地 Bridge，或显式配置
+  `EASYEDA_MCP_TRANSPORT=gateway` + `EASYEDA_MCP_GATEWAY_SPAWN=1` 受控拉起内置固定版零依赖
+  Node.js >= 20 Bridge（`MCP/EasyEDA/bridge/server.mjs`，单会话 Bearer Token 鉴权，
+  参见 [Bridge 配置示例](examples/bridge_config.example.json)）。全部查询通过审核过的固定
+  只读 `eda.*` 模板 + JSON 参数序列化执行，完整支持原理图/PCB/权威网表/库/DRC/Parity/Delta
+  只读审查，严禁跨轨漂移。真实本地 Node Bridge + 模拟官方扩展 WS 协议端到端已实测通过；
+  **真实 V3.2+ 桌面/网页版宿主仍标注为 `unverified`**（提供 `EASYEDA_MCP_GATEWAY_LIVE_TEST=1`
+  显式真机联调入口），且 **Gateway 轨全部设计写入、保存/重载及制造包落盘均保守返回
+  `UNSUPPORTED_CAPABILITY`**。
 - **已连网/已连铜皮器件移动、已锁定 PCB 封装移动、跨页连线、多单元器件放置/连线、
   厂商黑盒自动布线（`submit_routing_job` / `autoRouting`）、4 层及以上内电层布线、
-  原生拼板读写、Gateway 与外部自动下单/上传** 仍为 `UNSUPPORTED_CAPABILITY`。
+  原生拼板读写、Gateway 轨写入/保存/制造包落盘与外部自动下单/上传** 仍为 `UNSUPPORTED_CAPABILITY`。
 
 权威连通性唯一来源是 `eda.sch_Netlist`；离线标签与几何不证明连通、NC 或 ERC/DRC 通过。
 Delta 审查区分历史、新增、已解决问题；截断、不可用或范围不匹配时保持 incomplete/unavailable。

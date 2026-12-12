@@ -1,0 +1,15 @@
+{
+  "name": "easyeda-agent-mcp-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pinned zero-dependency local loopback HTTP<->WebSocket bridge for official EasyEDA Run API Gateway",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {}
+}

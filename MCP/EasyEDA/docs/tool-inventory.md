@@ -7,7 +7,7 @@ host capability. Exact measured Windows native profile: 4.1.128.eafc08c8.
 |---|---|
 | `easyeda_detect_environment` | Passive candidate build/hash, no executable launch |
 | `easyeda_get_capabilities` | Mode, supported scopes, unsupported actions, descriptor operations; no automatic live launch |
-| `easyeda_list_sessions` | Explicit offline/native transport; native child needs separate opt-in; never opens a project |
+| `easyeda_list_sessions` | Explicit offline/native/gateway transport; native child needs `EASYEDA_MCP_NATIVE_MCP=1`; gateway connects to loopback bridge (`49620–49629` or `EASYEDA_MCP_GATEWAY_URL`) or spawns pinned built-in Node Bridge with explicit `EASYEDA_MCP_TRANSPORT=gateway` + `EASYEDA_MCP_GATEWAY_SPAWN=1`; never opens a project |
 | `easyeda_list_documents` | Enumerated session, document/project identities; never activates a page |
 | `easyeda_bind_target` | Exact session/document/project; opaque binding, observed local path and epoch |
 | `easyeda_search_docs` | Bounded validated query; official --search, pagination |
@@ -129,13 +129,23 @@ forwarded to JavaScript. `easyeda_build_fabrication_package` uses strict boolean
 flags (`include_step`, `allow_diagnostic_on_check_failure`) and only writes into
 the sandboxed artifact root after full-project SHA-256 and unsaved-change checks.
 
-## Native wire boundary
+## Native and Gateway wire boundaries
 
 Actual vendor MCP advertises lceda-pro.help/discover/call, not our domain names.
 The parent privately translates fixed operation templates; none of those generic
 upstream commands, `code`, `code_file`, arbitrary method/path or argv is an agent
 parameter. Runtime build, descriptor shapes and target are checked. Native panel
 engineering reads and vendor black-box autorouting (`submit_routing_job`) remain unsupported.
+
+On the optional V2 Gateway track (`transport="gateway"`), the Python transport
+compiles only closed, audited read-only `eda.*` templates (`gateway_templates.py`)
+with double-JSON-encoded `Object.freeze(JSON.parse(...))` parameter binding and
+forwards them exclusively over loopback (`127.0.0.1:49620–49629`) to the pinned
+zero-dependency Node Bridge (`MCP/EasyEDA/bridge/server.mjs`) with single-session
+Bearer auth. All Gateway design writes (`preview_change`, `apply_change`),
+`save_and_verify`, `get_pcb_routing_history`, and `build_fabrication_package`
+return `UNSUPPORTED_CAPABILITY` even in `controlled_write` mode with `confirm=true`.
+Targets never drift or fall back across `native`, `gateway`, and `offline`.
 
 Resources:
 

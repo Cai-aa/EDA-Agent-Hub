@@ -3,8 +3,13 @@
 ## Decisions and mode boundary
 
 1. Independent Python package; no imports, dependency or source changes in KiCad
-   or ADS. Optional pinned Node/Gateway and vendor black-box autorouting
-   (`submit_routing_job` / `pcb_Document.autoRouting`) remain unsupported.
+   or ADS. Default Python install remains zero-Node-dependency. Optional V2
+   Gateway compatibility track uses a pinned, zero-dependency local loopback
+   Node.js >= 20 bridge (`MCP/EasyEDA/bridge/server.mjs`) speaking only the
+   official `easyeda/eext-run-api-gateway` protocol for **read-only diagnosis
+   and review** (all Gateway design writes, save/reload, and fabrication exports
+   return `UNSUPPORTED_CAPABILITY`). Vendor black-box autorouting
+   (`submit_routing_job` / `pcb_Document.autoRouting`) remains unsupported.
 2. Default `EASYEDA_MCP_MODE=read_only`. Explicit `controlled_write` enables only
    registered V1 actions after a per-target capability check on a certified build.
    Policy baseline is fully probed V4.1.118+; only 4.1.128.eafc08c8 is measured here.
@@ -25,6 +30,7 @@ strict MCP tools (23) / resources (2)
   -> settings + closed effect registry (read / bind / artifact_write / design_write) + exact target binding
   -> NativeCLI (passive-gated help/search/targeted docs)
   -> ChildMCPTransport -> measured native128 fixed source templates (SCH + PCB Layout/Sync + Routing/Pour/Rollback + Fabrication Export)
+  -> GatewayTransport -> optional pinned zero-dep loopback Node Bridge (127.0.0.1:49620-49629, Bearer auth) -> audited read-only `eda.*` templates (`gateway_templates.py`, JSON-bound args, writes closed)
   -> OfflineTransport -> bounded native/fixture records -> semantic index/diff
   -> routing: deterministic bounded-budget 2-layer A* PCB router, open-connection diagnostics, pour planner, Stuck Report & immutable session history
   -> authoritative netlist / native SCH & PCB DRC / scoped Delta & parity review
@@ -40,6 +46,8 @@ strict MCP tools (23) / resources (2)
 | transports/native_cli | fixed diagnostic argv, no shell, bounded subprocess output/deadline |
 | transports/child_mcp | bounded JSON-RPC, exact native identity/schema, no generic agent forwarding |
 | transports/native128 | measured static templates and explicit envelope/netlist normalization |
+| transports/gateway,gateway_templates | optional read-only Run API Gateway adapter (loopback-only URLs, `shell=False` Node >=20 launcher, JSON-bound audited `eda.*` templates, strict epoch/window isolation, all writes closed) |
+| bridge/server.mjs,ws_server.mjs | optional pinned zero-dependency Node.js >=20 loopback HTTP↔WebSocket bridge (`127.0.0.1:49620-49629`, Bearer auth, no CORS wildcard, no `/agent` WS, frame/timeout/zombie bounds) |
 | eprj3/records,schema,index | header/object + legacy fixture parsing, scopes, opaque provenance, units |
 | project/diff | complete file hash manifests, ordinary drift detection, scoped semantic comparison |
 | library/schematic/pcb | domain authority rules; live PCB views, spatial pad neighborhood window, DRC normalization & schematic-PCB parity |
@@ -287,6 +295,34 @@ five explicit gates:
    and atomically publishes via `os.replace`; any failure cleans staging with
    zero partial directory residue.
 
+## V2 Gateway compatibility track (read-only)
+
+For EasyEDA Pro V3.2+ desktop or web edition hosts that cannot use the V4.1.118+
+native `--mcp stdio` track, the package provides an optional, strictly read-only
+Gateway compatibility track:
+
+- **Zero Node dependency by default**: Python runtime dependencies stay strictly
+  `mcp` and `pydantic`. The optional bridge in `MCP/EasyEDA/bridge/` uses pure
+  Node.js >= 20 built-ins (`dependencies: {}`, zero `node_modules`) and never
+  runs `npx` or downloads remote packages.
+- **Official protocol only**: Speaks solely to the official
+  `easyeda/eext-run-api-gateway` extension over `ws://127.0.0.1:<49620-49629>/eda`
+  (`service: "easyeda-bridge"`, `register` with `windowId`, `ping`/`pong`,
+  `execute`/`result`/`error`). Never installs `.eext` packages or modifies user
+  "Allow external interaction" settings.
+- **Python owns all policy & templates**: `gateway_templates.py` compiles closed,
+  audited read-only `eda.*` queries with `Object.freeze(JSON.parse(<double-json>))`
+  parameter binding. Agent inputs can never become JS code.
+- **No cross-track drift**: `auto` still recommends `native` (V4.1.118+). Once a
+  `Target(transport="gateway", session_id=windowId, connection_epoch=...)` is
+  bound, disconnects or window reconnects raise `BRIDGE_DISCONNECTED` and never
+  fall back to `native` or `offline`.
+- **Conservative write gate**: Because Gateway persistence barriers and atomic
+  target binding are uncertified on live V3.2+/web hosts, every design write,
+  preview, save/reload, routing-history, and fabrication-export call against a
+  Gateway binding returns `UNSUPPORTED_CAPABILITY` even in `controlled_write`
+  mode with `confirm=true`.
+
 ## Threat model and residual limits
 
 - Fixed subprocess args, shell=False, bounded resources, redacted diagnostics;
@@ -301,8 +337,14 @@ five explicit gates:
   investigate actual state before intentionally creating a fresh baseline.
 - Only local workspace-contained folder persistence is certified. Cloud, other
   builds/platforms, full positional schemas and complete PCB reads remain gaps.
+- On the optional Gateway track, the official extension's `"easyeda-bridge"`
+  handshake string is not strong authentication: another process on the same
+  host can still connect to `ws://127.0.0.1:<port>/eda`. The bridge mitigates
+  remote/browser CSRF via loopback-only bind, Host/Origin checks, single-session
+  Bearer auth on HTTP control endpoints, and zero file/shell capabilities, but
+  same-host untrusted processes remain a residual risk.
 
 Stable errors include READ_ONLY_MODE, CONFIRMATION_REQUIRED, STALE_PREVIEW,
 UNSUPPORTED_CAPABILITY, TARGET_MISMATCH, SOURCE_CHANGED, UNSAVED_CHANGES,
-OUTCOME_UNKNOWN, PERSISTENCE_UNVERIFIED, CHECK_ERROR, RESULT_TOO_LARGE and
-PATH_ESCAPE.
+BRIDGE_DISCONNECTED, AMBIGUOUS_SESSION, OUTCOME_UNKNOWN, PERSISTENCE_UNVERIFIED,
+CHECK_ERROR, RESULT_TOO_LARGE and PATH_ESCAPE.

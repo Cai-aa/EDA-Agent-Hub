@@ -132,8 +132,9 @@ digest so pure DRC reads never spuriously trigger revision drift.
 | Historical positional arrays | retained opaque; no vendor slot table is certified |
 | Cloud persistence, macOS/Linux native hosts | unverified, writes refused |
 | Other V4 builds | CLI diagnostics V4.1.70+ gated; native child refused before launch without exact measured profile |
-| V3 / unknown passive metadata | no help/search/doc/MCP launch |
-| Gateway / Node / vendor black-box autorouting | deferred / unsupported |
+| V3 / unknown passive metadata | no native CLI help/search/doc/MCP launch; optional read-only Gateway track available if user manually installs official `eext-run-api-gateway` |
+| Gateway / Node (`transport="gateway"`) | **Pinned zero-dep loopback Node Bridge + simulated official extension WS protocol verified end-to-end** (read-only schematic/PCB/netlist/library/DRC/parity/Delta); **real V3.2+ desktop / web live hosts remain `unverified`**; all Gateway writes, save/reload, and fabrication exports return `UNSUPPORTED_CAPABILITY` |
+| Vendor black-box autorouting | unsupported (`UNSUPPORTED_CAPABILITY`) |
 
 Native write policy baseline remains **fully capability-probed V4.1.118+**, not
 blanket permission for all V4 versions. This deliverable certifies the exact local
@@ -192,6 +193,46 @@ blanket permission for all V4 versions. This deliverable certifies the exact loc
   mechanism. No automatic retry/reconnect or cross-transport fallback exists.
 - Cold `open` returns a session before a project is ready. Live test setup polls
   the documented readiness read with a deadline, not a write retry or GUI action.
+
+## Verified Official Run API Gateway Wire Protocol (V2 Compatibility Track)
+
+Verified directly against upstream official repositories on 2026-12-10:
+
+- Extension: `easyeda/eext-run-api-gateway` v**1.0.9** (commit `72f2f17ef594bd4af761aed476699c56e7eb2c17`, license **Apache-2.0**, `src/index.ts`).
+- Reference skill bridge inspected for protocol cross-check only (no code copied): `easyeda/easyeda-api-skill` v**1.1.104** (commit `ea284cae493470591cff6fa8b4887b3f14cc8d76`, GitHub SPDX license field `null`).
+
+Exact extension wire contract (`ws://127.0.0.1:<port>/eda`, ports `49620–49629`):
+
+1. **Port scan & handshake**: Extension scans `49620–49629` on `127.0.0.1` via `eda.sys_WebSocket.register(wsId, 'ws://127.0.0.1:' + port + '/eda', ...)` (2500 ms per-port timeout). Bridge immediately sends:
+   ```json
+   {"type":"handshake","service":"easyeda-bridge","clientType":"eda","protocolVersion":"1","timestamp":1700000000000}
+   ```
+   Extension verifies `msg.type === "handshake"` and `msg.service === "easyeda-bridge"`.
+2. **Window registration**: Extension sends `{"type":"register","windowId":"<sessionStorage-uuid>","timestamp":<ms>}`. Because `windowId` persists per tab across reconnects, our bridge assigns a fresh `connectionEpoch` per socket registration and guards `close` by socket identity (`entry.ws === ws`) so a reconnected tab invalidates old Python bindings without letting the superseded socket's close event evict the new connection.
+3. **Heartbeat & zombie cleanup**: Extension sends `{"type":"ping","id":"hb-<ms>","timestamp":<ms>}` every 15 s (45 s silence limit). Bridge replies `{"type":"pong","id":msg.id,"timestamp":<ms>}` and evicts silent zombie sockets (default 60 s).
+4. **Execution envelope**: Bridge sends `{"type":"execute","id":"<uuid>","code":"<compiled read-only template>","windowId":"<windowId>","timestamp":<ms>}`. Extension executes `new AsyncFunction('eda', msg.code)` and replies `{"type":"result","id":msg.id,"result":<value|null>}` or `{"type":"error","id":msg.id,"error":"<message>"}`. Bridge matches replies strictly by `(requestId, windowId, ws)`.
+5. **Control plane hardening (our independent `MCP/EasyEDA/bridge/server.mjs`)**:
+   - Hardcoded `127.0.0.1` bind (refuses `0.0.0.0`); zero third-party npm dependencies (`dependencies: {}`).
+   - Exposes ONLY `GET /health`, `GET /windows`, and `POST /execute` (explicit `windowId` required; optional `connectionEpoch` verified). No `/agent` WebSocket, no `Access-Control-Allow-Origin: *`, no file I/O, no shell.
+   - Requires constant-time `Authorization: Bearer <token>` (single-session token injected via env when spawned by Python), validates loopback peer + `Host` header, and rejects any HTTP `Origin` header (`403`).
+   - Enforces RFC 6455 masked client frames (`1002`), rejects binary frames (`1003`) and disallowed WS `Origin` (`403`), bounds frame/message sizes (`1009`), and exits on parent stdin EOF (`--exit-on-stdin-eof`).
+   - **Residual risk**: `"easyeda-bridge"` on `/eda` is not cryptographic authentication; another process on the same host could connect to `/eda`.
+
+### Live Gateway Host Status & Manual Verification Procedure
+
+- **Automated protocol verification**: **Passed** (real `MCP/EasyEDA/bridge/server.mjs` + self-owned RFC 6455 simulator of `eext-run-api-gateway` running real V8 `AsyncFunction` + real outer Python `stdio` MCP `ClientSession`).
+- **Real EasyEDA V3.2+ desktop / web edition hosts**: **`unverified`** (this repository never installs extensions or modifies user EDA external-interaction settings).
+- **Manual opt-in verification steps** (for users with a non-production demo project open):
+  1. Manually install official `easyeda/eext-run-api-gateway` in EasyEDA Pro V3.2+ desktop or web edition and enable **Allow external interaction** ("允许外部交互").
+  2. Run:
+     ```powershell
+     $env:EASYEDA_MCP_GATEWAY_LIVE_TEST='1'
+     $env:EASYEDA_MCP_GATEWAY_SPAWN='1'
+     MCP/EasyEDA/.venv/Scripts/python -m pytest MCP/EasyEDA/tests/test_live_gateway.py -q -s
+     Remove-Item Env:EASYEDA_MCP_GATEWAY_LIVE_TEST
+     Remove-Item Env:EASYEDA_MCP_GATEWAY_SPAWN
+     ```
+     (Or start `MCP/EasyEDA/bridge/server.mjs` manually with `EASYEDA_MCP_GATEWAY_TOKEN` and pass `EASYEDA_MCP_GATEWAY_URL` + `EASYEDA_MCP_GATEWAY_TOKEN` instead of `EASYEDA_MCP_GATEWAY_SPAWN=1`.)
 
 ## Historical 3.2.186 observation
 

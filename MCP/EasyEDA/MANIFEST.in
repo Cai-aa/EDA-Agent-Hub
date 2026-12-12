@@ -1,6 +1,9 @@
 include README.md README.zh-CN.md ARCHITECTURE.md .env.example .gitattributes uv.lock
 include probe_environment.py stdio_smoke.py
+include bridge/package.json bridge/package-lock.json bridge/README.md bridge/*.mjs
 recursive-include docs *.md *.json
-recursive-include examples *.toml
+recursive-include examples *.toml *.json
 recursive-include skills *.md
-recursive-include tests *.py *.esch2 *.epcb2 *.epan2 *.eprj3 *.ecfg *.md
+recursive-include tests *.py *.mjs *.esch2 *.epcb2 *.epan2 *.eprj3 *.ecfg *.md
+prune bridge/node_modules
+global-exclude node_modules/*

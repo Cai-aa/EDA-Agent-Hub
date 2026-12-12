@@ -1,0 +1,29 @@
+{
+  "_comment": "Manual reference example only; never auto-loaded or auto-registered. Choose either spawned built-in bridge OR external loopback bridge.",
+  "gateway_spawn_mode": {
+    "EASYEDA_MCP_WORKSPACE": "C:/path/to/allowed/workspace",
+    "EASYEDA_MCP_MODE": "read_only",
+    "EASYEDA_MCP_TRANSPORT": "gateway",
+    "EASYEDA_MCP_GATEWAY_SPAWN": "1",
+    "EASYEDA_MCP_GATEWAY_PORT": "49620",
+    "EASYEDA_MCP_NATIVE_MCP": "0"
+  },
+  "gateway_external_bridge_mode": {
+    "EASYEDA_MCP_WORKSPACE": "C:/path/to/allowed/workspace",
+    "EASYEDA_MCP_MODE": "read_only",
+    "EASYEDA_MCP_TRANSPORT": "gateway",
+    "EASYEDA_MCP_GATEWAY_URL": "http://127.0.0.1:49620",
+    "EASYEDA_MCP_GATEWAY_TOKEN": "replace-with-your-single-session-bearer-token",
+    "EASYEDA_MCP_NATIVE_MCP": "0"
+  },
+  "manual_bridge_command": [
+    "node",
+    "MCP/EasyEDA/bridge/server.mjs"
+  ],
+  "security_notes": [
+    "Bridge binds strictly to 127.0.0.1 in port range 49620-49629.",
+    "HTTP control plane (/health, /windows, /execute) requires Authorization: Bearer <token> and rejects browser Origin headers.",
+    "The official Run API Gateway extension's service='easyeda-bridge' handshake is NOT strong authentication; same-host processes remain a residual risk.",
+    "All Gateway design writes, save/reload, and fabrication package export return UNSUPPORTED_CAPABILITY."
+  ]
+}
