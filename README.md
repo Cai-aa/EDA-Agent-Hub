@@ -1,5 +1,7 @@
 # EDA Agent Hub
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 通过 AI Agent 驱动桌面 EDA 工具进行电路设计、布局布线、原生检查和制造导出。
 
 | 模块 | 文档 |
@@ -22,3 +24,7 @@ git clone https://github.com/Cai-aa/EDA-Agent-Hub.git
 - [NX 电源模块外壳](outputs/nx_power_module_enclosure/CAD_BRIEF.md)
 - [PCB 与外壳设计文章](outputs/wechat_article_ai_pcb_nx/AI自动完成PCB电路设计和对应外壳三维建模设计.md)
 - [KiCad Agent 调研](docs/kicad-agent-research.md)
+
+## 开源协议 / License
+
+本项目采用 [MIT License](LICENSE) 开源。 / This project is licensed under the [MIT License](LICENSE).
